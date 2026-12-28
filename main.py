@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -16,8 +18,57 @@ from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.2.0")
+try:
+    import sentry_sdk
+except ImportError:
+    sentry_sdk = None
+
+SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+if SENTRY_DSN and sentry_sdk is not None:
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        traces_sample_rate=0.0,
+        send_default_pii=False,
+        environment=os.getenv("RENDER_ENV", "beta"),
+    )
+
+
+def send_telegram_alert(title: str, details: str) -> None:
+    """Send a concise error alert to Telegram without ever breaking user requests."""
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    try:
+        text = f"🚨 Minuta Alert — {title}\n{details}"[:3800]
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = urllib.parse.urlencode({
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text,
+            "disable_web_page_preview": "true",
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST")
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass
+
+
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.0")
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request, exc: Exception):
+    if SENTRY_DSN and sentry_sdk is not None:
+        sentry_sdk.capture_exception(exc)
+    send_telegram_alert(
+        f"500 Error ({request.method} {request.url.path})",
+        f"{type(exc).__name__}: {str(exc)[:600]}",
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 app.add_middleware(
     CORSMiddleware,
@@ -792,6 +843,12 @@ def process_job_worker(
     except Exception as exc:
         job["stage"] = "failed"
         job["error"] = str(exc)
+        if SENTRY_DSN and sentry_sdk is not None:
+            sentry_sdk.capture_exception(exc)
+        send_telegram_alert(
+            f"Job Failed ({mode})",
+            f"File: {filename}\nDuration: {job.get('duration_sec', 0)}s\nError: {type(exc).__name__}: {str(exc)[:600]}",
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -806,6 +863,8 @@ def health():
         "chunk_seconds": CHUNK_SECONDS,
         "passcode_required": bool(APP_PASSCODE),
         "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "sentry_enabled": bool(SENTRY_DSN and sentry_sdk is not None),
+        "telegram_alerts_enabled": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
     }
 
 
