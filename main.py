@@ -17,7 +17,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.0.0")
+app = FastAPI(title="Minuta Mobile Backend", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,7 +58,7 @@ def verify_passcode(x_passcode: Optional[str]) -> None:
     if not APP_PASSCODE:
         return
     provided = (x_passcode or "").strip()
-    if not provided or not hmac.compare_digest(provided, APP_PASSCODE):
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), APP_PASSCODE.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid or missing access passcode.")
 
 
@@ -538,19 +538,28 @@ Return valid JSON ONLY:
     elif mode == "lecture":
         if seg_count >= 120:
             depth_guide = (
-                "This is a LONG lecture/webinar/training. Write a clear, comprehensive 3–4 paragraph Overview "
-                "covering the main thesis, structure, and learning outcomes. Extract 12–20 specific bullets covering "
-                "Key Concepts & Frameworks, Detailed Explanations/Examples, and Practical Takeaways from beginning, middle, and end."
+                "This is a LONG lecture/webinar/training. Write a thorough 3–4 paragraph Overview. "
+                "Extract 12–20 specific study bullets in 'discussions'. "
+                "Extract 6–10 'keyTerms' (important English/technical terms with concise Myanmar definitions). "
+                "Extract any genuine warnings/common mistakes in 'examTips' (empty [] if none). "
+                "Write 4–5 active-recall 'selfCheck' study questions grounded strictly in the lecture."
             )
         elif seg_count >= 40:
             depth_guide = (
-                "This is a MEDIUM-length lecture/webinar. Write a thorough 2–3 paragraph Overview and extract "
-                "8–14 specific bullets covering Key Concepts, Examples, and Practical Takeaways."
+                "This is a MEDIUM-length lecture/webinar/training. Write a clear 2–3 paragraph Overview. "
+                "Extract 8–14 specific study bullets in 'discussions'. "
+                "Extract 4–7 'keyTerms'. "
+                "Extract any genuine warnings/common mistakes in 'examTips' (empty [] if none). "
+                "Write 3–4 active-recall 'selfCheck' study questions grounded strictly in the lecture."
             )
         else:
             depth_guide = (
-                "This is a SHORT lecture/tutorial clip. Write a clear 1–2 paragraph Overview and extract "
-                "4–8 specific bullets covering the key concept, example, and takeaway."
+                "This is a SHORT lecture/tutorial/training clip. Keep it crisp and uncluttered! "
+                "Write a focused 1–2 paragraph Overview. "
+                "Extract 4–8 specific study bullets in 'discussions'. "
+                "Extract 2–4 genuinely useful 'keyTerms' (important terms/brand concepts with concise Myanmar definitions). "
+                "Leave 'examTips' as [] unless the speaker explicitly warns against a mistake. "
+                "Leave 'selfCheck' as [] (or at most 1–2 simple questions if clearly educational)."
             )
 
         prompt = f"""You are an expert Myanmar academic & business educator. Convert the bilingual lecture/webinar/training transcript below (approx. duration {last_time}, {seg_count} utterances) into a structured, study-ready **Lecture / Webinar Note** (NOT a meeting note).
@@ -559,11 +568,20 @@ LENGTH & COVERAGE TARGET:
 {depth_guide}
 
 STRICT RULES FOR LECTURE / WEBINAR NOTE:
-1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes.
-2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic terms (preserve acronyms/formulas like NPV, IFRS, ROI, KPI accurately). Do not leak foreign scripts.
-3. STRUCTURED STUDY BULLETS ("discussions"): Prefix each bullet with a clear bracketed category/topic tag, such as '[Key Concept] ...', '[Framework] ...', '[Example] ...', or '[Practical Takeaway] ...'. Include exact numbers, definitions, steps, and analogies stated by the speaker.
-4. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
-5. FACTUAL DISCIPLINE: Never invent facts, definitions, or figures not grounded in the transcript.
+1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'ဆွေးနွေးထားပါသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes (e.g., 'ဤသင်ခန်းစာတွင် ... ကို ရှင်းလင်းဖော်ပြထားပါသည်။', '... ကို လေ့ကျင့်သင်ကြားပေးထားပါသည်။').
+2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand terms (preserve acronyms, formulas, and brand names accurately). Do not leak foreign scripts.
+3. ACCURATE TAGS IN "discussions":
+   - Use '[Key Concept]' for core ideas/principles.
+   - Use '[Rule/Formula]' ONLY for exact rules, conditions, exceptions, or formulas.
+   - Use '[Framework]' ONLY when the speaker presents a real named model or step-by-step method (do NOT tag a general training goal as '[Framework]').
+   - Use '[Example]' for concrete examples, numbers, or case studies.
+   - Use '[Practical Takeaway]' for actionable advice or how to apply the lesson.
+4. STUDENT VALUE FIELDS:
+   - 'keyTerms': array of {{"term": "Exact English/Technical Term", "definition": "Short, clear Myanmar explanation strictly from the lecture"}}.
+   - 'examTips': array of strings for explicit warnings, common mistakes, or "don't confuse X with Y" points stated by the speaker (return [] if none).
+   - 'selfCheck': array of short active-recall study questions grounded strictly in the lecture (return [] for very short clips).
+5. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
+6. FACTUAL DISCIPLINE: Never invent facts, definitions, formulas, or exam tips not grounded in the transcript.
 
 Title hint: {title_hint}
 Full Transcript:
@@ -573,8 +591,11 @@ Return valid JSON ONLY:
 {{
   "title": "Descriptive lecture/webinar topic title",
   "output": {{
-    "summary": "Clear Myanmar Overview of the lecture/webinar purpose, core themes, and main learning outcomes",
+    "summary": "Clear Myanmar Overview of what is taught and the main learning outcomes",
     "discussions": ["[Key Concept] ...", "[Example] ...", "[Practical Takeaway] ..."],
+    "keyTerms": [{{"term": "Technical Term", "definition": "Concise Myanmar meaning"}}],
+    "examTips": [],
+    "selfCheck": [],
     "decisions": [],
     "actionItems": []
   }}
@@ -642,6 +663,18 @@ Return valid JSON ONLY:
         else:
             clean_actions.append(_clean_item(a))
 
+    raw_terms = out.get("keyTerms") or [] if mode == "lecture" else []
+    clean_terms = []
+    for t in raw_terms:
+        if isinstance(t, dict) and str(t.get("term", "")).strip():
+            clean_terms.append({
+                "term": clean_text_artifacts(str(t.get("term", ""))),
+                "definition": clean_text_artifacts(str(t.get("definition", ""))),
+            })
+
+    clean_exam_tips = [_clean_item(x) for x in (out.get("examTips") or []) if str(x).strip()] if mode == "lecture" else []
+    clean_self_check = [_clean_item(x) for x in (out.get("selfCheck") or []) if str(x).strip()] if mode == "lecture" else []
+
     return {
         "title": clean_text_artifacts(str(data.get("title") or title_hint)),
         "output": {
@@ -649,6 +682,9 @@ Return valid JSON ONLY:
             "discussions": [_clean_item(x) for x in (out.get("discussions") or out.get("keyPoints") or [])],
             "decisions": [_clean_item(x) for x in (out.get("decisions") or [])] if mode == "meeting" else [],
             "actionItems": clean_actions,
+            "keyTerms": clean_terms,
+            "examTips": clean_exam_tips,
+            "selfCheck": clean_self_check,
         },
     }
 
