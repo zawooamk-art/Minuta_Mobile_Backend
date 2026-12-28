@@ -1,0 +1,876 @@
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
+
+app = FastAPI(title="Minuta Mobile Backend", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "600"))  # 10 minutes per chunk
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash").split(",")
+    if m.strip()
+]
+MODEL_CHAIN = list(dict.fromkeys([GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]))
+APP_PASSCODE = os.getenv("APP_PASSCODE", "").strip()
+MAX_STORED_JOBS = 50
+
+# Bounded in-memory job store (replace with Redis/PostgreSQL for multi-worker production)
+JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+
+class TranscriptSegment(BaseModel):
+    time: str
+    speaker: str
+    text: str
+
+
+class SummarizeRequest(BaseModel):
+    transcript: List[TranscriptSegment]
+    mode: Literal["meeting", "summary", "lecture"] = "meeting"
+    title: Optional[str] = None
+
+
+def verify_passcode(x_passcode: Optional[str]) -> None:
+    if not APP_PASSCODE:
+        return
+    provided = (x_passcode or "").strip()
+    if not provided or not hmac.compare_digest(provided, APP_PASSCODE):
+        raise HTTPException(status_code=401, detail="Invalid or missing access passcode.")
+
+
+def get_client(override_api_key: Optional[str] = None) -> genai.Client:
+    api_key = (override_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("No Gemini API key configured on server or provided by client.")
+    return genai.Client(api_key=api_key)
+
+
+def format_hhmmss(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def parse_ts_to_sec(ts: str) -> int:
+    parts = [int(p) if p.isdigit() else 0 for p in str(ts).strip().split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return parts[0] if parts else 0
+
+
+def parse_json_safe(raw_text: str) -> Dict[str, Any]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip(), flags=re.IGNORECASE)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
+
+
+ALLOWED_SCRIPT_RE = re.compile(
+    r"[^\u0020-\u007E\u1000-\u109F\uAA60-\uAA7F\uA9E0-\uA9FF\u2000-\u206F\u20AC\u00A3\u00A5\u00B0\u00D7\u00F7\u2248\u2264\u2265\u2192\u2022\s]"
+)
+SINGLE_WORD_REPEAT_RE = re.compile(r"(\S+)(?:\s+\1){3,}")
+PHRASE_REPEAT_RE = re.compile(r"(\S+(?:\s+\S+){1,6})(?:\s+\1){2,}")
+CONTIG_REPEAT_RE = re.compile(r"([\u1000-\u109F]{2,6})\1{3,}")
+NOISY_SPK_TAG_RE = re.compile(r"\s*\((?:စကားပြော|အသံ|voice|speaking|audio)\)", re.IGNORECASE)
+SPK_NUM_GENDER_RE = re.compile(r"^(Speaker\s*\d+)\s*\((Male|Female)\)$", re.IGNORECASE)
+RUNAWAY_DIGIT_RE = re.compile(r"(\d)\1{11,}")
+NESTED_TS_SPEAKER_RE = re.compile(
+    r"^(?:\[?\d{1,2}:\d{1,2}(?::\d{1,3})?\]?\s*(?:Speaker\s*\d*(?:\s*\((?:Male|Female)\))?):\s*)+",
+    re.IGNORECASE,
+)
+
+
+def clean_text_artifacts(txt: str) -> str:
+    if not txt:
+        return ""
+    # Strip stray non-Myanmar/non-English scripts (Telugu, Gujarati, Lao, Arabic, Japanese, etc.)
+    cleaned = ALLOWED_SCRIPT_RE.sub("", txt)
+    # Collapse filler/word/phrase repetition loops (1 to 7 tokens)
+    cleaned = SINGLE_WORD_REPEAT_RE.sub(r"\1 \1", cleaned)
+    cleaned = PHRASE_REPEAT_RE.sub(r"\1", cleaned)
+    cleaned = CONTIG_REPEAT_RE.sub(r"\1 \1", cleaned)
+    # Collapse runaway repeated digit loops (e.g., 1000000000000000...)
+    cleaned = RUNAWAY_DIGIT_RE.sub(r"\1\1\1", cleaned)
+    # Collapse excessive spaces left by stripping
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def sanitize_speaker_label(spk: str, gender_map: Optional[Dict[str, str]] = None) -> str:
+    s = clean_text_artifacts(NOISY_SPK_TAG_RE.sub("", (spk or "").strip()))
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    if not s:
+        return "Speaker"
+    # Prevent 'Speaker 1 (Male)' flipping to 'Speaker 1 (Female)' mid-meeting
+    if gender_map is not None:
+        m = SPK_NUM_GENDER_RE.match(s)
+        if m:
+            base = re.sub(r"\s+", " ", m.group(1)).title()
+            gender = m.group(2).capitalize()
+            if base in gender_map:
+                return f"{base} ({gender_map[base]})"
+            gender_map[base] = gender
+            return f"{base} ({gender})"
+    return s
+
+
+def normalize_relative_ts(ts_str: str, max_chunk_sec: int) -> int:
+    raw_parts = str(ts_str).strip().split(":")
+    parts = [int(p) if p.isdigit() else 0 for p in raw_parts]
+    limit = max(60, int(max_chunk_sec))
+    # Handle Gemini emitting MM:SS:ms (e.g. '00:13:995', '08:18:292', '00:00:9')
+    if len(parts) == 3 and (len(raw_parts[2]) != 2 or parts[2] >= 60):
+        return max(0, min(parts[0] * 60 + parts[1], limit + 30))
+    raw_sec = parse_ts_to_sec(ts_str)
+    # Handle Gemini emitting MM:SS:xx (e.g. '05:10:49' -> 5m10s) in 10-min chunks
+    if len(parts) == 3 and raw_sec > limit + 30:
+        alt_mmss = parts[0] * 60 + parts[1]
+        if 0 <= alt_mmss <= limit + 60:
+            return alt_mmss
+        return limit
+    return max(0, min(raw_sec, limit + 30))
+
+
+def norm_for_dedup(txt: str) -> str:
+    return re.sub(r"[\s\u200b-\u200d.,;:!?()\[\]\"'\-–—]+", "", (txt or "").lower())
+
+
+def parse_transcript_lines(
+    raw_text: str,
+    offset_sec: int,
+    max_chunk_sec: int = CHUNK_SECONDS,
+    gender_map: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, str]]:
+    ts_pat = r"\d{1,2}:\d{1,2}(?::\d{1,3})?"
+    # Split inline merged turns (e.g. '... ။ [00:16:00] Speaker 2 (Female): ...')
+    normalized_raw = re.sub(
+        rf"\s+(?=\[{ts_pat}\]\s*(?:Speaker|[^:\[\]]{{1,30}}:))",
+        "\n",
+        raw_text or "",
+    )
+    lines = [ln.strip() for ln in normalized_raw.splitlines() if ln.strip()]
+    parsed: List[Dict[str, str]] = []
+    with_speaker = re.compile(rf"^\[?({ts_pat})\]?\s*([^:\[\]]{{1,50}}):\s*(.+)$")
+    speaker_first = re.compile(rf"^([^:\[\]]{{1,50}}):\s*\[({ts_pat})\]\s*(.+)$")
+    time_only = re.compile(rf"^\[({ts_pat})\]\s*(.+)$")
+    recent: List[str] = []
+    for ln in lines:
+        if ln.startswith("```"):
+            continue
+        m1 = with_speaker.match(ln)
+        m_sf = None if m1 else speaker_first.match(ln)
+        m2 = None if (m1 or m_sf) else time_only.match(ln)
+        if m1:
+            rel_s = normalize_relative_ts(m1.group(1), max_chunk_sec)
+            t_str = format_hhmmss(offset_sec + rel_s)
+            spk = sanitize_speaker_label(m1.group(2), gender_map)
+            txt = m1.group(3).strip()
+        elif m_sf:
+            rel_s = normalize_relative_ts(m_sf.group(2), max_chunk_sec)
+            t_str = format_hhmmss(offset_sec + rel_s)
+            spk = sanitize_speaker_label(m_sf.group(1), gender_map)
+            txt = m_sf.group(3).strip()
+        elif m2:
+            rel_s = normalize_relative_ts(m2.group(1), max_chunk_sec)
+            t_str = format_hhmmss(offset_sec + rel_s)
+            spk = "Speaker"
+            txt = m2.group(2).strip()
+        else:
+            t_str, spk, txt = format_hhmmss(offset_sec), "Speaker", ln
+        txt = NESTED_TS_SPEAKER_RE.sub("", txt).strip()
+        txt = clean_text_artifacts(txt)
+        if not txt:
+            continue
+        norm_txt = norm_for_dedup(txt)
+        if len(norm_txt) >= 12 and norm_txt in recent:
+            continue
+        recent.append(norm_txt)
+        if len(recent) > 80:
+            recent.pop(0)
+        parsed.append({"time": t_str, "speaker": spk, "text": txt})
+    return parsed
+
+
+def probe_duration_sec(file_path: Path) -> int:
+    # 1) Standard container format duration
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        val = float(res.stdout.strip())
+        if val > 0:
+            return max(1, int(val))
+    except Exception:
+        pass
+
+    # 2) Audio stream duration fallback (common for browser/mobile WebM)
+    cmd_stream = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    res_s = subprocess.run(cmd_stream, capture_output=True, text=True, check=False)
+    try:
+        val = float(res_s.stdout.strip())
+        if val > 0:
+            return max(1, int(val))
+    except Exception:
+        pass
+
+    # 3) Full decode duration fallback via ffmpeg -f null -
+    cmd_null = ["ffmpeg", "-i", str(file_path), "-f", "null", "-"]
+    res_n = subprocess.run(cmd_null, capture_output=True, text=True, check=False)
+    matches = re.findall(r"time=(\d{2}):(\d{2}):(\d{2}\.\d+)", res_n.stderr or "")
+    if matches:
+        hh, mm, ss = matches[-1]
+        total = int(hh) * 3600 + int(mm) * 60 + float(ss)
+        if total > 0:
+            return max(1, int(total))
+    return 0
+
+
+GEMINI_DIRECT_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".webm"}
+
+
+def convert_chunk_to_mp3_ffmpeg(input_path: Path, out_path: Path) -> Path:
+    # Fast lightweight path: return directly if already a Gemini-supported audio chunk <= 18 MB
+    ext = input_path.suffix.lower()
+    if ext in GEMINI_DIRECT_EXTS and input_path.stat().st_size <= 18 * 1024 * 1024:
+        return input_path
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i", str(input_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-b:a", "32k",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg convert failed: {proc.stderr[-400:]}")
+    return out_path
+
+
+def split_audio_ffmpeg(input_path: Path, out_dir: Path, chunk_sec: int = CHUNK_SECONDS) -> List[Path]:
+    ext = input_path.suffix.lower()
+    # 1) Try ultra-fast stream-copy splitting (1-3 seconds, zero re-encoding, zero CPU spike)
+    if ext in GEMINI_DIRECT_EXTS:
+        fast_ext = ext if ext != ".webm" else ".webm"
+        pattern_fast = out_dir / f"chunk_%04d{fast_ext}"
+        cmd_fast = [
+            "ffmpeg",
+            "-y",
+            "-i", str(input_path),
+            "-vn",
+            "-c:a", "copy",
+            "-f", "segment",
+            "-segment_time", str(chunk_sec),
+            "-reset_timestamps", "1",
+            str(pattern_fast),
+        ]
+        proc_fast = subprocess.run(cmd_fast, capture_output=True, text=True, check=False)
+        fast_chunks = sorted(out_dir.glob(f"chunk_*{fast_ext}"))
+        if proc_fast.returncode == 0 and fast_chunks:
+            return fast_chunks
+        for f in fast_chunks:
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
+    # 2) Fallback: lightweight mono 16kHz 32kbps MP3 (no heavy loudnorm filter)
+    pattern = out_dir / "chunk_%04d.mp3"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i", str(input_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-b:a", "32k",
+        "-f", "segment",
+        "-segment_time", str(chunk_sec),
+        "-reset_timestamps", "1",
+        str(pattern),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg split failed: {proc.stderr[-400:]}")
+    chunks = sorted(out_dir.glob("chunk_*.mp3"))
+    if not chunks:
+        raise RuntimeError("FFmpeg produced no audio chunks.")
+    return chunks
+
+
+def wait_for_file_active(client: genai.Client, uploaded_file: Any, timeout_sec: int = 90) -> Any:
+    current = uploaded_file
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        state_obj = getattr(current, "state", None)
+        state_name = getattr(state_obj, "name", str(state_obj or "")).upper()
+        if state_name in ("", "ACTIVE"):
+            return current
+        if state_name == "FAILED":
+            raise RuntimeError("Gemini Files API failed to process audio chunk.")
+        time.sleep(1.5)
+        current = client.files.get(name=current.name)
+    raise RuntimeError("Timed out waiting for uploaded audio chunk to become ACTIVE.")
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        code in msg
+        for code in ("429", "503", "500", "504", "404", "resource_exhausted", "unavailable", "high demand", "overloaded", "deadline")
+    )
+
+
+def call_with_retry(fn_for_model, retries_per_model: int = 3):
+    last_exc = None
+    delays = (4, 8, 15)
+    for model_name in MODEL_CHAIN:
+        for attempt in range(retries_per_model):
+            try:
+                return fn_for_model(model_name)
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                if "404" in msg or "not found" in msg or "no longer available" in msg:
+                    break
+                if is_retryable_error(exc):
+                    if attempt < retries_per_model - 1:
+                        time.sleep(delays[min(attempt, len(delays) - 1)])
+                        continue
+                    break
+                raise
+    raise last_exc
+
+
+AUDIO_MIME_MAP = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".aac": "audio/aac",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+
+
+def extract_speaker_roster(transcript: List[Dict[str, str]], max_speakers: int = 12) -> str:
+    """Summarize distinct speaker labels seen so far with a brief sample for cross-chunk continuity."""
+    if not transcript:
+        return ""
+    seen: Dict[str, str] = {}
+    for seg in transcript:
+        spk = (seg.get("speaker") or "").strip()
+        txt = (seg.get("text") or "").strip()
+        if not spk or spk.lower() == "speaker":
+            continue
+        if spk not in seen and txt:
+            seen[spk] = txt[:90]
+        if len(seen) >= max_speakers:
+            break
+    if not seen:
+        return ""
+    return "\n".join(f'- {spk}: e.g. "{sample}"' for spk, sample in seen.items())
+
+
+def transcribe_chunk(
+    client: genai.Client,
+    chunk_path: Path,
+    offset_sec: int,
+    language: str,
+    prev_context: str,
+    speaker_roster: str = "",
+    max_chunk_sec: int = CHUNK_SECONDS,
+    gender_map: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, str]]:
+    mime_type = AUDIO_MIME_MAP.get(chunk_path.suffix.lower(), "audio/mpeg")
+    uploaded = wait_for_file_active(
+        client,
+        client.files.upload(file=str(chunk_path), config={"mime_type": mime_type}),
+    )
+    prompt = (
+        "You are an elite Myanmar and English corporate speech-to-text transcriber.\n"
+        f"Language mode: {language} (Myanmar + English code-switching is very common; keep spoken English words, acronyms, numbers, amounts, percentages, and dates intact inside Myanmar sentences—do NOT translate or paraphrase).\n"
+        "CRITICAL QUALITY RULES:\n"
+        "1. COMPLETENESS: Transcribe EVERY spoken utterance from the very first second to the very last second of this audio chunk. Do NOT summarize, skip quiet remarks, omit transitions, or stop early.\n"
+        "2. SCRIPT PURITY: Output ONLY Myanmar Unicode script and English ASCII letters, digits, and standard punctuation. STRICTLY FORBIDDEN to output Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters.\n"
+        "3. CONTEXTUAL & FINANCE GLOSSARY ACCURACY: Use surrounding conversation context to resolve soft/fast speech and Myanmar-accented English correctly (never output phonetic nonsense). Recognize and spell corporate/finance/audit terms accurately in English:\n"
+        "   - CAPEX (not capes), OPEX, Power BI / BI (not DVI), Sales Mix (not save miss / semi-miss), Receivables / AR Days (not receiver), Forecast (not focus), Retail (not retry), P&L (not PRN / P N), G&A (not G&R / GNA), Management, Gross Profit (GP), Working Capital, Cash Flow, Prepayment, Volume, Revenue, Budget, Unit Cost, Depreciation, CFO, Audit, Internal Control, Risk Management, Suspense Account, Key Control, Fixed Asset, SOP, Inventory Variance, Reconciliation, KPI, Deadline, Due (not foreign words).\n"
+        "4. NATURAL JOINED BURMESE SPACING: Write natural, properly joined Myanmar words—NEVER put spaces between every syllable. Correct: 'အရောင်းပမာဏ တိုးတက်လာပါတယ်'. Wrong: 'အ ရောင်း ပ မာ ဏ တိုး တက် လာ ပါ တယ်'. Add spaces ONLY at natural phrase boundaries or around English terms/numbers.\n"
+        "5. NO REPETITIONS OR LOOPS: Never repeat the same filler word (e.g., 'ဟုတ်') or short phrase (e.g., 'အဲ့ဒီလိုမျိုး လေး ပေါ့ ။') more than twice in a row. Never loop or re-transcribe earlier sentences.\n"
+        "6. STRICT SPEAKER DIARIZATION (CRITICAL):\n"
+        "   - Listen carefully to vocal pitch, gender, timbre, speaking pace, and role cues to separate EVERY distinct speaker.\n"
+        "   - Start a NEW line with a new timestamp EVERY time the speaker changes (never merge two speakers' dialogue or Q&A into one line, even for short interjections like 'ဟုတ်ကဲ့' or follow-up questions).\n"
+        "   - Label speakers consistently as 'Speaker 1 (Male)', 'Speaker 2 (Female)', 'Speaker 3 (Male)', etc. If a speaker's name or clear role is spoken/introduced in the audio, include it consistently in parentheses.\n"
+        "   - Pay special attention to separating DIFFERENT SAME-GENDER voices during Q&A or back-and-forth (e.g., if two men converse, label them 'Speaker 1 (Male)' and 'Speaker 3 (Male)'—do NOT merge both into Speaker 1).\n"
+        "   - NEVER add filler words like '(စကားပြော)' to speaker labels, and NEVER change a speaker's gender tag mid-meeting.\n"
+        "   - Do NOT default every line to 'Speaker 1' unless only one person actually speaks throughout the chunk.\n"
+        f"7. TIMESTAMPS: Always use [HH:MM:SS] starting from up to [{format_hhmmss(max_chunk_sec)}] (do NOT put minutes in the hours slot). Never invent timestamps past the chunk end.\n"
+        "8. OUTPUT FORMAT (one speaker turn per line):\n"
+        " Speaker 1 (Male): Exact verbatim spoken words\n"
+        " Speaker 2 (Female): Next speaker's exact words\n"
+    )
+    if speaker_roster:
+        prompt += (
+            "\nKNOWN SPEAKERS FROM EARLIER CHUNKS (match by role/context/voice clues when continuing):\n"
+            f"{speaker_roster}\n"
+        )
+    if prev_context:
+        prompt += (
+            "\nCONTINUITY CONTEXT ONLY (DO NOT RE-TRANSCRIBE OR REPEAT THESE LINES—start strictly after them):\n"
+            f"{prev_context}\n"
+        )
+
+    try:
+        resp = call_with_retry(
+            lambda model_name: client.models.generate_content(
+                model=model_name,
+                contents=[prompt, uploaded],
+                config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=16384),
+            )
+        )
+        return parse_transcript_lines(
+            resp.text or "",
+            offset_sec,
+            max_chunk_sec=max_chunk_sec,
+            gender_map=gender_map,
+        )
+    finally:
+        try:
+            client.files.delete(name=uploaded.name)
+        except Exception:
+            pass
+
+
+def synthesize_notes(client: genai.Client, transcript: List[Dict[str, str]], mode: str, title_hint: str) -> Dict[str, Any]:
+    full_text = "\n".join(f"[{t['time']}] {t['speaker']}: {t['text']}" for t in transcript)
+    seg_count = len(transcript)
+    last_time = transcript[-1]["time"] if transcript else "00:00:00"
+
+    if mode == "meeting":
+        if seg_count >= 120:
+            depth_guide = "This is a LONG, detailed meeting. Write a rich, comprehensive 3–4 paragraph Executive Summary covering context/purpose, all major themes, critical numbers/risks/issues, key agreements, and immediate priorities. You MUST extract at least 12–20+ highly specific [Topic Name] discussion bullets covering EVERY distinct section (beginning, middle, and end) and EVERY concrete Action Item mentioned (do not over-compress into 3 rows)."
+        elif seg_count >= 40:
+            depth_guide = "This is a MEDIUM-length meeting. Write a thorough 2–3 paragraph Executive Summary covering purpose, main findings/themes, figures, and outcomes. Extract 8–15 specific discussion bullets."
+        else:
+            depth_guide = "This is a SHORT meeting. Write a thorough 1–2 paragraph Executive Summary capturing every key point without losing detail. Extract every concrete point discussed."
+
+        prompt = f"""You are a Chief-of-Staff level Myanmar executive advisor. Analyze the ENTIRE bilingual transcript below (approx. duration {last_time}, {seg_count} utterances) and produce an executive-grade, comprehensive, hyper-specific Myanmar Meeting Note.
+
+LENGTH & COVERAGE TARGET:
+{depth_guide}
+
+STRICT QUALITY RULES:
+1. SCRIPT PURITY & CLEAN BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Write smooth, grammatical, executive Myanmar prose with properly joined Burmese words (no syllable-by-syllable spaces).
+2. FINANCE TERM NORMALIZATION: Silently correct obvious ASR mishearings from the transcript into proper corporate English terms (e.g., capes→CAPEX, DVI→Power BI/BI, save miss/semi-miss→Sales Mix, receiver→Receivables, focus→Forecast, retry→Retail, PRN/P N→P&L, G&R/GNA→G&A, မန်နေဂျင်ယာ့ဒ်→Management, Performance Management = လုပ်ငန်းစွမ်းဆောင်ရည် စီမံခန့်ခွဲမှု, NOT ဖျော်ဖြေမှု).
+3. MYANMAR UNIT & FIGURE SANITY CHECK: Carefully distinguish Myanmar monetary units: သိန်း (lakhs = 100,000), သန်း (million = 1,000,000), and ဘီလီယံ (billion = 1,000,000,000). Cross-check figures against the meeting's overall scale (e.g., if annual revenue is ~90B–96B or annual G&A is ~7.8B, a monthly figure of '1,300' is far more likely '1,300 သိန်း (0.13B)' than '1.3B'). If the unit or a count conflicts across the transcript (e.g., 6 vs 8 vehicles), explicitly flag it as '(ယူနစ်/ကိန်းဂဏန်း ပြန်လည်အတည်ပြုရန်)' instead of guessing.
+4. NO GENERIC SUMMARY: Do NOT write vague 2-sentence summaries. Synthesize the entire arc of the meeting from beginning to end—why the meeting happened, every major topic debated, key figures/amounts/percentages/dates, root causes/blockers, major conclusions, and what happens next.
+5. HYPER-SPECIFIC "discussions": FORBIDDEN to write vague bullets like "ဘတ်ဂျက်ကိစ္စ ဆွေးနွေးခဲ့သည်" or "လုပ်ငန်းစဉ်များ သုံးသပ်ခဲ့သည်". Every single bullet MUST follow this standard:
+   - Start with a concise topic label, e.g. "[Topic Name] ..."
+   - State specifically WHAT happened, WHO raised or argued what (speaker/role if mentioned), EXACT figures/names/systems/documents/timelines mentioned, the root cause or risk identified, and the conclusion or open question.
+   - Include concrete detail from EVERY major section of the transcript (beginning, middle, and end).
+6. SPECIFIC 'decisions' & 'actionItems':
+   - 'decisions': Record every clear approval, rejection, rule change, policy direction, or agreement with exact scope/numbers/conditions.
+   - 'actionItems': Extract every actionable next step mentioned or implied. 'owner' MUST be the exact person/team/role named (or 'To Confirm' if genuinely unnamed). 'task' MUST be concrete and executable—specify exact document, system, report, check, or follow-up (NEVER write generic phrases like 'ဆက်လက်ဆောင်ရွက်ရန်' or 'ပြင်ဆင်ရန်'). 'deadline' MUST state the exact date/day/timeframe mentioned (or 'TBD').
+7. FACTUAL DISCIPLINE: Never invent names, numbers, or deadlines not grounded in the transcript.
+
+Title hint: {title_hint}
+Full Transcript:
+{full_text}
+
+Return valid JSON ONLY:
+{{
+  "title": "Specific descriptive meeting title",
+  "output": {{
+    "summary": "Comprehensive multi-paragraph Myanmar executive summary covering the whole meeting",
+    "discussions": ["[Topic 1] Detailed specific point with facts, numbers, context, and outcome", "[Topic 2] ..."],
+    "decisions": ["Specific decision 1 with scope/details"],
+    "actionItems": [{{"owner": "Exact Owner/Team", "task": "Concrete specific deliverable/action in smooth Myanmar", "deadline": "Exact date/timeframe or TBD"}}]
+  }}
+}}"""
+    elif mode == "lecture":
+        if seg_count >= 120:
+            depth_guide = (
+                "This is a LONG lecture/webinar/training. Write a clear, comprehensive 3–4 paragraph Overview "
+                "covering the main thesis, structure, and learning outcomes. Extract 12–20 specific bullets covering "
+                "Key Concepts & Frameworks, Detailed Explanations/Examples, and Practical Takeaways from beginning, middle, and end."
+            )
+        elif seg_count >= 40:
+            depth_guide = (
+                "This is a MEDIUM-length lecture/webinar. Write a thorough 2–3 paragraph Overview and extract "
+                "8–14 specific bullets covering Key Concepts, Examples, and Practical Takeaways."
+            )
+        else:
+            depth_guide = (
+                "This is a SHORT lecture/tutorial clip. Write a clear 1–2 paragraph Overview and extract "
+                "4–8 specific bullets covering the key concept, example, and takeaway."
+            )
+
+        prompt = f"""You are an expert Myanmar academic & business educator. Convert the bilingual lecture/webinar/training transcript below (approx. duration {last_time}, {seg_count} utterances) into a structured, study-ready **Lecture / Webinar Note** (NOT a meeting note).
+
+LENGTH & COVERAGE TARGET:
+{depth_guide}
+
+STRICT RULES FOR LECTURE / WEBINAR NOTE:
+1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes.
+2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic terms (preserve acronyms/formulas like NPV, IFRS, ROI, KPI accurately). Do not leak foreign scripts.
+3. STRUCTURED STUDY BULLETS ("discussions"): Prefix each bullet with a clear bracketed category/topic tag, such as '[Key Concept] ...', '[Framework] ...', '[Example] ...', or '[Practical Takeaway] ...'. Include exact numbers, definitions, steps, and analogies stated by the speaker.
+4. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
+5. FACTUAL DISCIPLINE: Never invent facts, definitions, or figures not grounded in the transcript.
+
+Title hint: {title_hint}
+Full Transcript:
+{full_text}
+
+Return valid JSON ONLY:
+{{
+  "title": "Descriptive lecture/webinar topic title",
+  "output": {{
+    "summary": "Clear Myanmar Overview of the lecture/webinar purpose, core themes, and main learning outcomes",
+    "discussions": ["[Key Concept] ...", "[Example] ...", "[Practical Takeaway] ..."],
+    "decisions": [],
+    "actionItems": []
+  }}
+}}"""
+    else:
+        if seg_count >= 120:
+            depth_guide = "This is a LONG recording. Write a rich, clear 3–4 paragraph overview capturing the entire storyline/argument and all key facts, figures, and conclusions. Extract 10–18 specific key-point bullets covering beginning, middle, and end."
+        elif seg_count >= 40:
+            depth_guide = "This is a MEDIUM-length recording. Write a clear 2–3 paragraph overview covering the core message, facts, and takeaways. Extract 6–12 specific key-point bullets."
+        else:
+            depth_guide = "This is a SHORT recording (e.g., news clip, video, podcast segment, lecture, or voice note). Write a crisp, informative 1–2 paragraph summary covering every important fact and takeaway without padding. Extract 3–8 specific key-point bullets."
+
+        prompt = f"""You are an expert Myanmar editor and analyst. Summarize the bilingual audio transcript below (approx. duration {last_time}, {seg_count} utterances) as a clean, objective **General Summary** (NOT a meeting note).
+
+LENGTH & COVERAGE TARGET:
+{depth_guide}
+
+STRICT RULES FOR GENERAL SUMMARY:
+1. NO MEETING-NOTE LANGUAGE (CRITICAL): Do NOT frame this as a meeting unless the transcript is explicitly an organizational meeting. Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'တင်ပြခဲ့သည်', 'အစည်းအဝေးဆုံးဖြတ်ချက်', or ending the title with 'ဆွေးနွေးချက်'. Instead, write naturally as a factual summary of the audio/video/news/talk (e.g., 'ယခု အသံဖိုင်/သတင်းတွင် ...', '... ဟု ဖော်ပြထားသည်။', '... ဖြစ်ပေါ်လျက်ရှိသည်။').
+2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Use properly joined Burmese words (no syllable-by-syllable spaces).
+3. FACTUAL KEY POINTS ("discussions"): Extract crisp, information-dense takeaway bullets starting with a short topic tag (e.g., '[ခေါင်းစဉ်] ...'). Include exact names, numbers, dates, locations, and cause-effect details grounded strictly in the transcript. Do NOT end bullets with 'ဆွေးနွေးခဲ့သည်။' or 'တင်ပြခဲ့သည်။'.
+4. IGNORE OBVIOUS OUTRO/AD NOISE: If the very last line is an unrelated background ad or stray noise, omit it from the summary.
+5. NO DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
+6. FACTUAL DISCIPLINE: Never invent facts, names, dates, or figures not stated in the transcript.
+
+Title hint: {title_hint}
+Full Transcript:
+{full_text}
+
+Return valid JSON ONLY:
+{{
+  "title": "Concise descriptive topic title (do NOT end with ဆွေးနွေးချက်)",
+  "output": {{
+    "summary": "Clear, natural, non-meeting Myanmar general summary covering all key facts and context",
+    "discussions": ["[Key Point 1] Concrete factual takeaway with exact figures/names/context", "[Key Point 2] ..."],
+    "decisions": [],
+    "actionItems": []
+  }}
+}}"""
+
+    resp = call_with_retry(
+        lambda model_name: client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.2,
+                max_output_tokens=16384,
+                response_mime_type="application/json",
+            ),
+        )
+    )
+    data = parse_json_safe(resp.text or "{}")
+    out = data.get("output", data)
+
+    def _clean_item(val: Any) -> Any:
+        if isinstance(val, str):
+            return clean_text_artifacts(val)
+        return val
+
+    raw_actions = out.get("actionItems") or [] if mode == "meeting" else []
+    clean_actions = []
+    for a in raw_actions:
+        if isinstance(a, dict):
+            clean_actions.append({k: _clean_item(v) for k, v in a.items()})
+        else:
+            clean_actions.append(_clean_item(a))
+
+    return {
+        "title": clean_text_artifacts(str(data.get("title") or title_hint)),
+        "output": {
+            "summary": clean_text_artifacts(str(out.get("summary", ""))),
+            "discussions": [_clean_item(x) for x in (out.get("discussions") or out.get("keyPoints") or [])],
+            "decisions": [_clean_item(x) for x in (out.get("decisions") or [])] if mode == "meeting" else [],
+            "actionItems": clean_actions,
+        },
+    }
+
+
+def process_job_worker(
+    job_id: str,
+    work_dir: Path,
+    raw_files: List[Path],
+    mode: str,
+    language: str,
+    filename: str,
+    override_api_key: Optional[str] = None,
+) -> None:
+    job = JOBS[job_id]
+    try:
+        client = get_client(override_api_key)
+        job["stage"] = "splitting"
+
+        chunks_dir = work_dir / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+
+        chunk_items: List[tuple[Path, int]] = []
+        total_dur = 0
+        if len(raw_files) == 1:
+            raw_file = raw_files[0]
+            total_dur = probe_duration_sec(raw_file)
+            split_paths = split_audio_ffmpeg(raw_file, chunks_dir, CHUNK_SECONDS)
+            for idx, sp in enumerate(split_paths):
+                chunk_items.append((sp, idx * CHUNK_SECONDS))
+        else:
+            # Multi-chunk live recording: verify converted MP3 exists, otherwise fall back to original raw chunk
+            offset = 0
+            for idx, rf in enumerate(raw_files):
+                if not rf.exists() or rf.stat().st_size == 0:
+                    continue
+                dur = probe_duration_sec(rf)
+                out_mp3 = chunks_dir / f"live_chunk_{idx:04d}.mp3"
+                chosen = None
+                try:
+                    convert_chunk_to_mp3_ffmpeg(rf, out_mp3)
+                    if out_mp3.exists() and out_mp3.stat().st_size > 0:
+                        chosen = out_mp3
+                except Exception:
+                    chosen = None
+                if chosen is None:
+                    chosen = rf
+                if not chosen.exists() or chosen.stat().st_size == 0:
+                    raise RuntimeError(f"Live audio chunk {idx + 1} is missing or empty ({rf.name}).")
+                chunk_items.append((chosen, offset))
+                actual_dur = dur or probe_duration_sec(chosen)
+                offset += max(1, actual_dur)
+                total_dur += max(1, actual_dur)
+
+        if not chunk_items:
+            raise RuntimeError("No valid audio chunks were received.")
+
+        job["duration_sec"] = total_dur
+        job["total_chunks"] = len(chunk_items)
+        job["stage"] = "transcribing"
+
+        all_transcript: List[Dict[str, str]] = []
+        recent_norms: List[str] = []
+        gender_map: Dict[str, str] = {}
+        for idx, (cpath, offset_sec) in enumerate(chunk_items):
+            prev_ctx = "\n".join(f"{t['speaker']}: {t['text']}" for t in all_transcript[-4:])
+            roster = extract_speaker_roster(all_transcript)
+            c_dur = probe_duration_sec(cpath) or CHUNK_SECONDS
+            segs = transcribe_chunk(
+                client,
+                cpath,
+                offset_sec,
+                language,
+                prev_ctx,
+                roster,
+                max_chunk_sec=max(CHUNK_SECONDS, c_dur),
+                gender_map=gender_map,
+            )
+            # Cross-chunk deduplication to strip echoed prev_context lines
+            for seg in segs:
+                n_txt = norm_for_dedup(seg.get("text", ""))
+                if len(n_txt) >= 12 and n_txt in recent_norms:
+                    continue
+                if n_txt:
+                    recent_norms.append(n_txt)
+                    if len(recent_norms) > 80:
+                        recent_norms.pop(0)
+                all_transcript.append(seg)
+            job["completed_chunks"] = idx + 1
+            job["transcript"] = all_transcript
+
+        job["stage"] = "summarizing"
+        synth = synthesize_notes(client, all_transcript, mode, filename)
+        job["title"] = synth["title"]
+        job["output"] = synth["output"]
+        job["stage"] = "completed"
+    except Exception as exc:
+        job["stage"] = "failed"
+        job["error"] = str(exc)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.get("/health")
+def health():
+    ffmpeg_ok = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+    return {
+        "status": "ok",
+        "version": app.version,
+        "ffmpeg_available": ffmpeg_ok,
+        "chunk_seconds": CHUNK_SECONDS,
+        "passcode_required": bool(APP_PASSCODE),
+        "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+    }
+
+
+@app.post("/api/auth/verify")
+def verify_auth(x_passcode: Optional[str] = Header(default=None)):
+    verify_passcode(x_passcode)
+    return {
+        "authorized": True,
+        "passcode_required": bool(APP_PASSCODE),
+        "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+    }
+
+
+@app.post("/api/jobs")
+async def create_transcription_job(
+    background_tasks: BackgroundTasks,
+    file: Optional[UploadFile] = File(default=None),
+    files: Optional[List[UploadFile]] = File(default=None),
+    mode: Literal["meeting", "summary", "lecture"] = Form("meeting"),
+    language: Literal["bilingual", "my", "en"] = Form("bilingual"),
+    x_passcode: Optional[str] = Header(default=None),
+    x_gemini_key: Optional[str] = Header(default=None),
+):
+    verify_passcode(x_passcode)
+    if not (x_gemini_key or "").strip() and not os.getenv("GEMINI_API_KEY", "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="No Gemini API key configured on server or provided in X-Gemini-Key header.",
+        )
+
+    uploads: List[UploadFile] = []
+    if files:
+        uploads.extend([u for u in files if u is not None])
+    elif file is not None:
+        uploads.append(file)
+    if not uploads:
+        raise HTTPException(status_code=400, detail="No audio file uploaded.")
+
+    job_id = str(uuid.uuid4())
+    work_dir = Path(tempfile.mkdtemp(prefix=f"minuta_{job_id}_"))
+    raw_paths: List[Path] = []
+    for idx, up in enumerate(uploads):
+        suffix = Path(up.filename or "audio.webm").suffix or ".webm"
+        raw_path = work_dir / f"input_{idx:04d}{suffix}"
+        with raw_path.open("wb") as out_f:
+            while chunk := await up.read(1024 * 1024):
+                out_f.write(chunk)
+        raw_paths.append(raw_path)
+
+    primary_name = uploads[0].filename or "Recorded Audio"
+
+    if len(JOBS) >= MAX_STORED_JOBS:
+        JOBS.popitem(last=False)
+
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "title": primary_name,
+        "mode": mode,
+        "language": language,
+        "stage": "queued",
+        "duration_sec": 0,
+        "completed_chunks": 0,
+        "total_chunks": 0,
+        "transcript": [],
+        "output": None,
+        "error": None,
+    }
+
+    background_tasks.add_task(
+        process_job_worker,
+        job_id,
+        work_dir,
+        raw_paths,
+        mode,
+        language,
+        primary_name,
+        x_gemini_key,
+    )
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str, x_passcode: Optional[str] = Header(default=None)):
+    verify_passcode(x_passcode)
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JOBS[job_id]
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str, x_passcode: Optional[str] = Header(default=None)):
+    verify_passcode(x_passcode)
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail="Job not found")
+    del JOBS[job_id]
+    return {"deleted": True}
+
+
+@app.post("/api/summarize")
+def resummarize(
+    req: SummarizeRequest,
+    x_passcode: Optional[str] = Header(default=None),
+    x_gemini_key: Optional[str] = Header(default=None),
+):
+    verify_passcode(x_passcode)
+    if not req.transcript:
+        raise HTTPException(status_code=400, detail="Transcript is empty")
+    try:
+        client = get_client(x_gemini_key)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    transcript_dicts = [s.model_dump() for s in req.transcript]
+    return synthesize_notes(client, transcript_dicts, req.mode, req.title or "Meeting Note")
