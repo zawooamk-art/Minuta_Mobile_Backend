@@ -29,13 +29,17 @@ SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-if SENTRY_DSN and sentry_sdk is not None:
-    sentry_sdk.init(
-        dsn=SENTRY_DSN,
-        traces_sample_rate=0.0,
-        send_default_pii=False,
-        environment=os.getenv("RENDER_ENV", "beta"),
-    )
+SENTRY_ACTIVE = False
+if SENTRY_ACTIVE:
+    try:
+        sentry_sdk.init(
+            dsn=SENTRY_DSN,
+            traces_sample_rate=0.0,
+            environment=os.getenv("RENDER_ENV", "beta"),
+        )
+        SENTRY_ACTIVE = True
+    except Exception:
+        SENTRY_ACTIVE = False
 
 
 def send_telegram_alert(title: str, details: str) -> None:
@@ -57,12 +61,12 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.0")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.1")
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc: Exception):
-    if SENTRY_DSN and sentry_sdk is not None:
+    if SENTRY_ACTIVE:
         sentry_sdk.capture_exception(exc)
     send_telegram_alert(
         f"500 Error ({request.method} {request.url.path})",
@@ -843,7 +847,7 @@ def process_job_worker(
     except Exception as exc:
         job["stage"] = "failed"
         job["error"] = str(exc)
-        if SENTRY_DSN and sentry_sdk is not None:
+        if SENTRY_ACTIVE:
             sentry_sdk.capture_exception(exc)
         send_telegram_alert(
             f"Job Failed ({mode})",
@@ -863,7 +867,7 @@ def health():
         "chunk_seconds": CHUNK_SECONDS,
         "passcode_required": bool(APP_PASSCODE),
         "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        "sentry_enabled": bool(SENTRY_DSN and sentry_sdk is not None),
+        "sentry_enabled": SENTRY_ACTIVE,
         "telegram_alerts_enabled": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
     }
 
