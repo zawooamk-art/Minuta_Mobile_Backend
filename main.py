@@ -30,7 +30,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 SENTRY_ACTIVE = False
-if SENTRY_ACTIVE:
+if SENTRY_DSN and sentry_sdk is not None:
     try:
         sentry_sdk.init(
             dsn=SENTRY_DSN,
@@ -39,7 +39,12 @@ if SENTRY_ACTIVE:
         )
         SENTRY_ACTIVE = True
     except Exception:
-        SENTRY_ACTIVE = False
+        try:
+            sentry_sdk.init(dsn=SENTRY_DSN)
+            SENTRY_ACTIVE = True
+        except Exception as _sentry_err:
+            print(f"Sentry init skipped: {_sentry_err}")
+            SENTRY_ACTIVE = False
 
 
 def send_telegram_alert(title: str, details: str) -> None:
@@ -61,7 +66,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.1")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.2")
 
 
 @app.exception_handler(Exception)
