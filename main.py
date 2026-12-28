@@ -17,7 +17,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.1.0")
+app = FastAPI(title="Minuta Mobile Backend", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -569,7 +569,7 @@ LENGTH & COVERAGE TARGET:
 
 STRICT RULES FOR LECTURE / WEBINAR NOTE:
 1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'ဆွေးနွေးထားပါသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes (e.g., 'ဤသင်ခန်းစာတွင် ... ကို ရှင်းလင်းဖော်ပြထားပါသည်။', '... ကို လေ့ကျင့်သင်ကြားပေးထားပါသည်။').
-2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand terms (preserve acronyms, formulas, and brand names accurately). Do not leak foreign scripts.
+2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand terms (preserve acronyms, formulas, and brand names accurately). Do not leak foreign scripts. Double-check Burmese spelling and complete words (e.g., 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ').
 3. ACCURATE TAGS IN "discussions":
    - Use '[Key Concept]' for core ideas/principles.
    - Use '[Rule/Formula]' ONLY for exact rules, conditions, exceptions, or formulas.
@@ -579,7 +579,7 @@ STRICT RULES FOR LECTURE / WEBINAR NOTE:
 4. STUDENT VALUE FIELDS:
    - 'keyTerms': array of {{"term": "Exact English/Technical Term", "definition": "Short, clear Myanmar explanation strictly from the lecture"}}.
    - 'examTips': array of strings for explicit warnings, common mistakes, or "don't confuse X with Y" points stated by the speaker (return [] if none).
-   - 'selfCheck': array of short active-recall study questions grounded strictly in the lecture (return [] for very short clips).
+   - 'selfCheck': array of {{"q": "Short active-recall study question grounded strictly in the lecture", "a": "Concise 1–2 line grounded Myanmar answer"}} objects (return [] for very short clips).
 5. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
 6. FACTUAL DISCIPLINE: Never invent facts, definitions, formulas, or exam tips not grounded in the transcript.
 
@@ -673,7 +673,16 @@ Return valid JSON ONLY:
             })
 
     clean_exam_tips = [_clean_item(x) for x in (out.get("examTips") or []) if str(x).strip()] if mode == "lecture" else []
-    clean_self_check = [_clean_item(x) for x in (out.get("selfCheck") or []) if str(x).strip()] if mode == "lecture" else []
+    clean_self_check = []
+    if mode == "lecture":
+        for sc in (out.get("selfCheck") or []):
+            if isinstance(sc, dict):
+                q_txt = clean_text_artifacts(str(sc.get("q") or sc.get("question") or "")).strip()
+                a_txt = clean_text_artifacts(str(sc.get("a") or sc.get("answer") or "")).strip()
+                if q_txt:
+                    clean_self_check.append({"q": q_txt, "a": a_txt})
+            elif str(sc).strip():
+                clean_self_check.append({"q": clean_text_artifacts(str(sc)).strip(), "a": ""})
 
     return {
         "title": clean_text_artifacts(str(data.get("title") or title_hint)),
