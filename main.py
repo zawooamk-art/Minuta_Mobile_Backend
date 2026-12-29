@@ -66,7 +66,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.2")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.3")
 
 
 @app.exception_handler(Exception)
@@ -138,7 +138,7 @@ def format_hhmmss(seconds: int) -> str:
 
 
 def parse_ts_to_sec(ts: str) -> int:
-    parts = [int(p) if p.isdigit() else 0 for p in str(ts).strip().split(":")]
+    parts = [int(p.strip()) if p.strip().isdigit() else 0 for p in str(ts).strip().split(":")]
     if len(parts) == 3:
         return parts[0] * 3600 + parts[1] * 60 + parts[2]
     if len(parts) == 2:
@@ -164,11 +164,20 @@ ALLOWED_SCRIPT_RE = re.compile(
 SINGLE_WORD_REPEAT_RE = re.compile(r"(\S+)(?:\s+\1){3,}")
 PHRASE_REPEAT_RE = re.compile(r"(\S+(?:\s+\S+){1,6})(?:\s+\1){2,}")
 CONTIG_REPEAT_RE = re.compile(r"([\u1000-\u109F]{2,6})\1{3,}")
-NOISY_SPK_TAG_RE = re.compile(r"\s*\((?:စကားပြော|အသံ|voice|speaking|audio)\)", re.IGNORECASE)
+NOISY_SPK_TAG_RE = re.compile(
+    r"\s*\((?:စကားပြော|အသံ|voice|speaking|audio|laughter|laughing|cackle|chuckle|giggle|sigh|cough|clearing throat|applause|music|noise)\)",
+    re.IGNORECASE,
+)
 SPK_NUM_GENDER_RE = re.compile(r"^(Speaker\s*\d+)\s*\((Male|Female)\)$", re.IGNORECASE)
+SPK_TRAILING_STRAY_RE = re.compile(r"(\))\s*[a-zA-Z]{1,2}\s*$")
 RUNAWAY_DIGIT_RE = re.compile(r"(\d)\1{11,}")
+NESTED_TS_ONLY_RE = re.compile(r"^\[?\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\]\s*")
 NESTED_TS_SPEAKER_RE = re.compile(
-    r"^(?:\[?\d{1,2}:\d{1,2}(?::\d{1,3})?\]?\s*(?:Speaker\s*\d*(?:\s*\((?:Male|Female)\))?):\s*)+",
+    r"^(?:\[?\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\]?\s*)?(Speaker\s*\d+\s*\((?:Male|Female)\)[a-zA-Z]{0,2}|[^:\[\]]{1,50}):\s*",
+    re.IGNORECASE,
+)
+NESTED_SPK_NO_COLON_RE = re.compile(
+    r"^(Speaker\s*\d+\s*\((?:Male|Female)\))[a-zA-Z]{0,2}\s+",
     re.IGNORECASE,
 )
 
@@ -191,6 +200,7 @@ def clean_text_artifacts(txt: str) -> str:
 
 def sanitize_speaker_label(spk: str, gender_map: Optional[Dict[str, str]] = None) -> str:
     s = clean_text_artifacts(NOISY_SPK_TAG_RE.sub("", (spk or "").strip()))
+    s = SPK_TRAILING_STRAY_RE.sub(r"\1", s)
     s = re.sub(r"\s{2,}", " ", s).strip()
     if not s:
         return "Speaker"
@@ -208,7 +218,7 @@ def sanitize_speaker_label(spk: str, gender_map: Optional[Dict[str, str]] = None
 
 
 def normalize_relative_ts(ts_str: str, max_chunk_sec: int) -> int:
-    raw_parts = str(ts_str).strip().split(":")
+    raw_parts = [p.strip() for p in str(ts_str).strip().split(":")]
     parts = [int(p) if p.isdigit() else 0 for p in raw_parts]
     limit = max(60, int(max_chunk_sec))
     # Handle Gemini emitting MM:SS:ms (e.g. '00:13:995', '08:18:292', '00:00:9')
@@ -234,7 +244,7 @@ def parse_transcript_lines(
     max_chunk_sec: int = CHUNK_SECONDS,
     gender_map: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, str]]:
-    ts_pat = r"\d{1,2}:\d{1,2}(?::\d{1,3})?"
+    ts_pat = r"\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?"
     # Split inline merged turns (e.g. '... ။ [00:16:00] Speaker 2 (Female): ...')
     normalized_raw = re.sub(
         rf"\s+(?=\[{ts_pat}\]\s*(?:Speaker|[^:\[\]]{{1,30}}:))",
@@ -245,12 +255,15 @@ def parse_transcript_lines(
     parsed: List[Dict[str, str]] = []
     with_speaker = re.compile(rf"^\[?({ts_pat})\]?\s*([^:\[\]]{{1,50}}):\s*(.+)$")
     speaker_first = re.compile(rf"^([^:\[\]]{{1,50}}):\s*\[({ts_pat})\]\s*(.+)$")
-    time_only = re.compile(rf"^\[({ts_pat})\]\s*(.+)$")
+    time_only = re.compile(rf"^\[?({ts_pat})\]\s*(.+)$")
     recent: List[str] = []
     for ln in lines:
         if ln.startswith("```"):
             continue
         m1 = with_speaker.match(ln)
+        # Prevent nested timestamp fragments like '[00:34:03] 4: 03]' from parsing as speaker='4'
+        if m1 and m1.group(2).strip().isdigit():
+            m1 = None
         m_sf = None if m1 else speaker_first.match(ln)
         m2 = None if (m1 or m_sf) else time_only.match(ln)
         if m1:
@@ -270,7 +283,31 @@ def parse_transcript_lines(
             txt = m2.group(2).strip()
         else:
             t_str, spk, txt = format_hhmmss(offset_sec), "Speaker", ln
-        txt = NESTED_TS_SPEAKER_RE.sub("", txt).strip()
+        # Strip accidental double-stamped timestamps (e.g., '0: 08] ...' or '5: 16] Speaker 2 (Female)z ...')
+        for _ in range(2):
+            ts_only_m = NESTED_TS_ONLY_RE.match(txt)
+            if ts_only_m:
+                if t_str == format_hhmmss(offset_sec):
+                    raw_nested_ts = ts_only_m.group(0).strip("[] ")
+                    rel_s = normalize_relative_ts(raw_nested_ts, max_chunk_sec)
+                    t_str = format_hhmmss(offset_sec + rel_s)
+                txt = txt[ts_only_m.end():].strip()
+            else:
+                break
+
+        nested_m = NESTED_TS_SPEAKER_RE.match(txt)
+        if nested_m:
+            if spk == "Speaker":
+                spk = sanitize_speaker_label(nested_m.group(1), gender_map)
+            txt = txt[nested_m.end():].strip()
+        else:
+            nested_nc = NESTED_SPK_NO_COLON_RE.match(txt)
+            if nested_nc:
+                if spk == "Speaker":
+                    spk = sanitize_speaker_label(nested_nc.group(1), gender_map)
+                txt = txt[nested_nc.end():].strip()
+
+        txt = NOISY_SPK_TAG_RE.sub("", txt).strip()
         txt = clean_text_artifacts(txt)
         if not txt:
             continue
@@ -501,8 +538,13 @@ def transcribe_chunk(
         "CRITICAL QUALITY RULES:\n"
         "1. COMPLETENESS: Transcribe EVERY spoken utterance from the very first second to the very last second of this audio chunk. Do NOT summarize, skip quiet remarks, omit transitions, or stop early.\n"
         "2. SCRIPT PURITY: Output ONLY Myanmar Unicode script and English ASCII letters, digits, and standard punctuation. STRICTLY FORBIDDEN to output Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters.\n"
-        "3. CONTEXTUAL & FINANCE GLOSSARY ACCURACY: Use surrounding conversation context to resolve soft/fast speech and Myanmar-accented English correctly (never output phonetic nonsense). Recognize and spell corporate/finance/audit terms accurately in English:\n"
-        "   - CAPEX (not capes), OPEX, Power BI / BI (not DVI), Sales Mix (not save miss / semi-miss), Receivables / AR Days (not receiver), Forecast (not focus), Retail (not retry), P&L (not PRN / P N), G&A (not G&R / GNA), Management, Gross Profit (GP), Working Capital, Cash Flow, Prepayment, Volume, Revenue, Budget, Unit Cost, Depreciation, CFO, Audit, Internal Control, Risk Management, Suspense Account, Key Control, Fixed Asset, SOP, Inventory Variance, Reconciliation, KPI, Deadline, Due (not foreign words).\n"
+        "3. CONTEXTUAL & ADVISORY FINANCE GLOSSARY ACCURACY: Use surrounding conversation context to resolve soft/fast speech and Myanmar-accented English correctly (never output phonetic nonsense or Burmese transliteration for English finance terms). Keep these corporate finance, accounting, tax, audit, and advisory terms in clean English:\n"
+        "   - Mishearing fixes: CAPEX (not capes), OPEX, Power BI / BI (not DVI), Sales Mix (not save miss/semi-miss), Receivables / AR Days (not receiver), Forecast (not focus), Retail (not retry), P&L (not PRN/P N), G&A (not G&R/GNA), Journal Entry (not ဂျာနယ်အက်ထရီ), Finished Goods (not ဖ်နက် ကွတ်စ်), Manual (not မန်နျူရယ်).\n"
+        "   - Reporting & Accounting: P&L, Income Statement, Balance Sheet, Cash Flow Statement, Trial Balance, General Ledger (GL), Sub-Ledger, Chart of Accounts, Journal Entry, Debit, Credit, Accrual, Prepayment, Deferred Revenue, Suspense Account, Retained Earnings, Dividend Distribution, Minority Interest, Consolidation, Intercompany, IFRS, IAS, MFRS, Audit Trail, Materiality.\n"
+        "   - Inventory & COGS: Opening Balance, Closing Balance, Finished Goods, Work-in-Progress (WIP), Raw Materials, Raw Consumption, COGS, Inventory Valuation, WAC (Weighted Average Cost), FIFO, LIFO, NRV, Stock Count, Inventory Variance, Inventory Adjustment, Write-off, Scrap, BOM, Landed Cost.\n"
+        "   - Fixed Assets & PPE: PPE, PPE Register, Asset List, CAPEX, OPEX, Depreciation, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Residual Value, Revaluation, Impairment, Disposal, Capitalization, Machinery, Electrical Equipment, Intangible Assets, Goodwill, Amortization, Lease (IFRS 16).\n"
+        "   - Working Capital, Treasury & Tax: AR / DSO, AP / DPO, DIO, Cash Conversion Cycle (CCC), Bad Debt Provision, Aging Schedule, Credit Term, Bank Reconciliation, Petty Cash, FX Gain/Loss, Exchange Rate, Debt Servicing, Loan Covenant, Commercial Tax (CT), Corporate Income Tax (CIT), Withholding Tax (WHT), Specific Goods Tax (SGT), Transfer Pricing, License Fee, Legal Fee, Overhead.\n"
+        "   - FP&A, Advisory & Valuation: Budget, Rolling Forecast, Variance Analysis, Sales Mix, Gross Profit (GP/GPM), Contribution Margin, Break-Even, EBITDA, EBIT, Net Profit Margin, ROE, ROA, ROIC, Debt-to-Equity, Current Ratio, Quick Ratio, DCF, WACC, Terminal Value, NPV, IRR, Payback Period, Enterprise Value (EV), Equity Value, EV/EBITDA, P/E, Due Diligence (FDD/LDD/TDD), Feasibility Study, M&A, Joint Venture (JV), SPA, Term Sheet, CFO, Internal Control, Key Control, Segregation of Duties (SoD), Risk Register, SOP, Reconciliation, KPI, ERP, Deadline, Due.\n"
         "4. NATURAL JOINED BURMESE SPACING: Write natural, properly joined Myanmar words—NEVER put spaces between every syllable. Correct: 'အရောင်းပမာဏ တိုးတက်လာပါတယ်'. Wrong: 'အ ရောင်း ပ မာ ဏ တိုး တက် လာ ပါ တယ်'. Add spaces ONLY at natural phrase boundaries or around English terms/numbers.\n"
         "5. NO REPETITIONS OR LOOPS: Never repeat the same filler word (e.g., 'ဟုတ်') or short phrase (e.g., 'အဲ့ဒီလိုမျိုး လေး ပေါ့ ။') more than twice in a row. Never loop or re-transcribe earlier sentences.\n"
         "6. STRICT SPEAKER DIARIZATION (CRITICAL):\n"
@@ -569,7 +611,7 @@ LENGTH & COVERAGE TARGET:
 
 STRICT QUALITY RULES:
 1. SCRIPT PURITY & CLEAN BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Write smooth, grammatical, executive Myanmar prose with properly joined Burmese words (no syllable-by-syllable spaces).
-2. FINANCE TERM NORMALIZATION: Silently correct obvious ASR mishearings from the transcript into proper corporate English terms (e.g., capes→CAPEX, DVI→Power BI/BI, save miss/semi-miss→Sales Mix, receiver→Receivables, focus→Forecast, retry→Retail, PRN/P N→P&L, G&R/GNA→G&A, မန်နေဂျင်ယာ့ဒ်→Management, Performance Management = လုပ်ငန်းစွမ်းဆောင်ရည် စီမံခန့်ခွဲမှု, NOT ဖျော်ဖြေမှု).
+2. ADVISORY FINANCE TERM NORMALIZATION & NO PHONETIC TRANSLITERATION: Silently correct obvious ASR mishearings into proper corporate English terms (e.g., capes→CAPEX, DVI→Power BI/BI, save miss/semi-miss→Sales Mix, receiver→Receivables, focus→Forecast, retry→Retail, PRN/P N→P&L, G&R/GNA→G&A, မန်နေဂျင်ယာ့ဒ်→Management, Performance Management = လုပ်ငန်းစွမ်းဆောင်ရည် စီမံခန့်ခွဲမှု, NOT ဖျော်ဖြေမှု). KEEP ALL standard English accounting, finance, tax, audit, valuation, and advisory terms in clean English instead of phonetic Burmese transliteration (e.g., write 'Finished Goods', NOT 'ဖ်နက် ကွတ်စ်'; 'Journal Entry', NOT 'ဂျာနယ်အက်ထရီ'; 'Manual', NOT 'မန်နျူရယ်'; 'Inventory', NOT 'အင်ဗင်တရီ'; and keep P&L, Balance Sheet, Cash Flow, Trial Balance, General Ledger, Opening/Closing Balance, WIP, COGS, WAC, FIFO, NRV, PPE Register, CAPEX, OPEX, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Impairment, AR/AP/DSO/DPO/DIO, Working Capital, Bank Reconciliation, WHT, CT, CIT, SGT, License Fee, Overhead, EBITDA, EBIT, DCF, WACC, NPV, IRR, EV, Due Diligence, Feasibility Study, M&A, JV, IFRS/IAS, Internal Control, SoD, KPI, ERP in English). Proofread Burmese spelling carefully (e.g., 'ထည့်ရန်' NOT 'ထ်ထည့်ရန်', 'စက်ယန္တရား' NOT 'စက်ယတရား', 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ').
 3. MYANMAR UNIT & FIGURE SANITY CHECK: Carefully distinguish Myanmar monetary units: သိန်း (lakhs = 100,000), သန်း (million = 1,000,000), and ဘီလီယံ (billion = 1,000,000,000). Cross-check figures against the meeting's overall scale (e.g., if annual revenue is ~90B–96B or annual G&A is ~7.8B, a monthly figure of '1,300' is far more likely '1,300 သိန်း (0.13B)' than '1.3B'). If the unit or a count conflicts across the transcript (e.g., 6 vs 8 vehicles), explicitly flag it as '(ယူနစ်/ကိန်းဂဏန်း ပြန်လည်အတည်ပြုရန်)' instead of guessing.
 4. NO GENERIC SUMMARY: Do NOT write vague 2-sentence summaries. Synthesize the entire arc of the meeting from beginning to end—why the meeting happened, every major topic debated, key figures/amounts/percentages/dates, root causes/blockers, major conclusions, and what happens next.
 5. HYPER-SPECIFIC "discussions": FORBIDDEN to write vague bullets like "ဘတ်ဂျက်ကိစ္စ ဆွေးနွေးခဲ့သည်" or "လုပ်ငန်းစဉ်များ သုံးသပ်ခဲ့သည်". Every single bullet MUST follow this standard:
@@ -629,7 +671,7 @@ LENGTH & COVERAGE TARGET:
 
 STRICT RULES FOR LECTURE / WEBINAR NOTE:
 1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'ဆွေးနွေးထားပါသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes (e.g., 'ဤသင်ခန်းစာတွင် ... ကို ရှင်းလင်းဖော်ပြထားပါသည်။', '... ကို လေ့ကျင့်သင်ကြားပေးထားပါသည်။').
-2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand terms (preserve acronyms, formulas, and brand names accurately). Do not leak foreign scripts. Double-check Burmese spelling and complete words (e.g., 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ').
+2. SCRIPT PURITY, ENGLISH FINANCE TERMS & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand/financial terms. Keep standard English accounting, finance, tax, audit, valuation, and advisory terms (e.g., Finished Goods, Journal Entry, COGS, WAC, PPE Register, Opening/Closing Balance, NBV, Accumulated Depreciation, EBITDA, DCF, WACC, NPV, IRR, Due Diligence, IFRS, Internal Control, SoD, WHT, CT, CIT, ERP) in clean English rather than phonetic Burmese transliteration. Do not leak foreign scripts. Double-check Burmese spelling and complete words (e.g., 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ', 'ထည့်ရန်', 'စက်ယန္တရား').
 3. ACCURATE TAGS IN "discussions":
    - Use '[Key Concept]' for core ideas/principles.
    - Use '[Rule/Formula]' ONLY for exact rules, conditions, exceptions, or formulas.
@@ -675,7 +717,7 @@ LENGTH & COVERAGE TARGET:
 
 STRICT RULES FOR GENERAL SUMMARY:
 1. NO MEETING-NOTE LANGUAGE (CRITICAL): Do NOT frame this as a meeting unless the transcript is explicitly an organizational meeting. Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'တင်ပြခဲ့သည်', 'အစည်းအဝေးဆုံးဖြတ်ချက်', or ending the title with 'ဆွေးနွေးချက်'. Instead, write naturally as a factual summary of the audio/video/news/talk (e.g., 'ယခု အသံဖိုင်/သတင်းတွင် ...', '... ဟု ဖော်ပြထားသည်။', '... ဖြစ်ပေါ်လျက်ရှိသည်။').
-2. SCRIPT PURITY & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Use properly joined Burmese words (no syllable-by-syllable spaces).
+2. SCRIPT PURITY, ENGLISH FINANCE TERMS & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Keep standard English business, finance, accounting, tax, audit, valuation, and advisory terms (e.g., Finished Goods, Journal Entry, Manual, Inventory, Opening/Closing Balance, COGS, WAC, PPE, NBV, Depreciation, EBITDA, DCF, WACC, Due Diligence, IFRS, WHT, CT, CIT, Internal Control, KPI) in clean English rather than phonetic Burmese transliteration. Use properly joined Burmese words and proofread spelling carefully.
 3. FACTUAL KEY POINTS ("discussions"): Extract crisp, information-dense takeaway bullets starting with a short topic tag (e.g., '[ခေါင်းစဉ်] ...'). Include exact names, numbers, dates, locations, and cause-effect details grounded strictly in the transcript. Do NOT end bullets with 'ဆွေးနွေးခဲ့သည်။' or 'တင်ပြခဲ့သည်။'.
 4. IGNORE OBVIOUS OUTRO/AD NOISE: If the very last line is an unrelated background ad or stray noise, omit it from the summary.
 5. NO DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
