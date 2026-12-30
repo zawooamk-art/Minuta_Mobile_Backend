@@ -66,7 +66,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.4")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.5")
 
 
 @app.exception_handler(Exception)
@@ -171,9 +171,13 @@ NOISY_SPK_TAG_RE = re.compile(
 SPK_NUM_GENDER_RE = re.compile(r"^(Speaker\s*\d+)\s*\((Male|Female)\)$", re.IGNORECASE)
 SPK_TRAILING_STRAY_RE = re.compile(r"(\))\s*[a-zA-Z]{1,2}\s*$")
 RUNAWAY_DIGIT_RE = re.compile(r"(\d)\1{11,}")
-NESTED_TS_ONLY_RE = re.compile(r"^\[?\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\]\s*")
+NESTED_TS_ONLY_RE = re.compile(r"^\[?\s*\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\s*\]\s*")
+INLINE_STAGE_CUE_RE = re.compile(
+    r"\[\s*(?:spoken\s+as\s+[^\]]+|laughs?|laughing|chuckles?|giggles?|sighs?|coughs?|applause|music|noise|clears?\s+throat|crosstalk)\s*\]\s*:?\s*",
+    re.IGNORECASE,
+)
 NESTED_TS_SPEAKER_RE = re.compile(
-    r"^(?:\[?\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\]?\s*)?(Speaker\s*\d+\s*\((?:Male|Female)\)[a-zA-Z]{0,2}|[^:\[\]]{1,50}):\s*",
+    r"^(?:\[?\s*\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\s*\]?\s*)?(Speaker\s*\d+\s*\((?:Male|Female)\)[a-zA-Z]{0,2}|[^:\[\]]{1,50}):\s*",
     re.IGNORECASE,
 )
 NESTED_SPK_NO_COLON_RE = re.compile(
@@ -247,15 +251,15 @@ def parse_transcript_lines(
     ts_pat = r"\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?"
     # Split inline merged turns (e.g. '... ။ [00:16:00] Speaker 2 (Female): ...')
     normalized_raw = re.sub(
-        rf"\s+(?=\[{ts_pat}\]\s*(?:Speaker|[^:\[\]]{{1,30}}:))",
+        rf"\s+(?=\[\s*{ts_pat}\s*\]\s*(?:Speaker|[^:\[\]]{{1,30}}:))",
         "\n",
         raw_text or "",
     )
     lines = [ln.strip() for ln in normalized_raw.splitlines() if ln.strip()]
     parsed: List[Dict[str, str]] = []
-    with_speaker = re.compile(rf"^\[?({ts_pat})\]?\s*([^:\[\]]{{1,50}}):\s*(.+)$")
-    speaker_first = re.compile(rf"^([^:\[\]]{{1,50}}):\s*\[({ts_pat})\]\s*(.+)$")
-    time_only = re.compile(rf"^\[?({ts_pat})\]\s*(.+)$")
+    with_speaker = re.compile(rf"^\[?\s*({ts_pat})\s*\]?\s*([^:\[\]]{{1,50}}):\s*(.+)$")
+    speaker_first = re.compile(rf"^([^:\[\]]{{1,50}}):\s*\[\s*({ts_pat})\s*\]\s*(.+)$")
+    time_only = re.compile(rf"^\[?\s*({ts_pat})\s*\]\s*(.+)$")
     recent: List[str] = []
     for ln in lines:
         if ln.startswith("```"):
@@ -307,7 +311,7 @@ def parse_transcript_lines(
                     spk = sanitize_speaker_label(nested_nc.group(1), gender_map)
                 txt = txt[nested_nc.end():].strip()
 
-        txt = NOISY_SPK_TAG_RE.sub("", txt).strip()
+        txt = INLINE_STAGE_CUE_RE.sub("", NOISY_SPK_TAG_RE.sub("", txt)).strip()
         txt = clean_text_artifacts(txt)
         if not txt:
             continue
@@ -543,7 +547,7 @@ def transcribe_chunk(
         "   - Reporting & Accounting: P&L, Income Statement, Balance Sheet, Cash Flow Statement, Trial Balance, General Ledger (GL), Sub-Ledger, Chart of Accounts, Journal Entry, Debit, Credit, Accrual, Prepayment, Deferred Revenue, Suspense Account, Retained Earnings, Dividend Distribution, Minority Interest, Consolidation, Intercompany, IFRS, IAS, MFRS, Audit Trail, Materiality.\n"
         "   - Inventory & COGS: Opening Balance, Closing Balance, Finished Goods, Work-in-Progress (WIP), Raw Materials, Raw Consumption, COGS, Inventory Valuation, WAC (Weighted Average Cost), FIFO, LIFO, NRV, Stock Count, Inventory Variance, Inventory Adjustment, Write-off, Scrap, BOM, Landed Cost.\n"
         "   - Fixed Assets & PPE: PPE, PPE Register, Asset List, CAPEX, OPEX, Depreciation, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Residual Value, Revaluation, Impairment, Disposal, Capitalization, Machinery, Electrical Equipment, Intangible Assets, Goodwill, Amortization, Lease (IFRS 16).\n"
-        "   - Working Capital, Treasury & Tax: AR / DSO, AP / DPO, DIO, Cash Conversion Cycle (CCC), Bad Debt Provision, Aging Schedule, Credit Term, Bank Reconciliation, Petty Cash, FX Gain/Loss, Exchange Rate, Debt Servicing, Loan Covenant, Commercial Tax (CT), Corporate Income Tax (CIT), Withholding Tax (WHT), Specific Goods Tax (SGT), Transfer Pricing, License Fee, Legal Fee, Overhead.\n"
+        "   - Working Capital, Treasury & Tax: Bank Overdraft (OD — never write 'Overdraft (O/T)'), Carriage Inward (never write 'Carrying Inward'), AR / DSO, AP / DPO, DIO, Cash Conversion Cycle (CCC), Bad Debt Provision, Aging Schedule, Credit Term, Bank Reconciliation, Petty Cash, FX Gain/Loss, Exchange Rate, Debt Servicing, Loan Covenant, Commercial Tax (CT), Corporate Income Tax (CIT), Withholding Tax (WHT), Specific Goods Tax (SGT), Transfer Pricing, License Fee, Legal Fee, Overhead.\n"
         "   - FP&A, Advisory & Valuation: Budget, Rolling Forecast, Variance Analysis, Sales Mix, Gross Profit (GP/GPM), Contribution Margin, Break-Even, EBITDA, EBIT, Net Profit Margin, ROE, ROA, ROIC, Debt-to-Equity, Current Ratio, Quick Ratio, DCF, WACC, Terminal Value, NPV, IRR, Payback Period, Enterprise Value (EV), Equity Value, EV/EBITDA, P/E, Due Diligence (FDD/LDD/TDD), Feasibility Study, M&A, Joint Venture (JV), SPA, Term Sheet, CFO, Internal Control, Key Control, Segregation of Duties (SoD), Risk Register, SOP, Reconciliation, KPI, ERP, Deadline, Due.\n"
         "4. NATURAL JOINED BURMESE SPACING: Write natural, properly joined Myanmar words—NEVER put spaces between every syllable. Correct: 'အရောင်းပမာဏ တိုးတက်လာပါတယ်'. Wrong: 'အ ရောင်း ပ မာ ဏ တိုး တက် လာ ပါ တယ်'. Add spaces ONLY at natural phrase boundaries or around English terms/numbers.\n"
         "5. NO REPETITIONS OR LOOPS: Never repeat the same filler word (e.g., 'ဟုတ်') or short phrase (e.g., 'အဲ့ဒီလိုမျိုး လေး ပေါ့ ။') more than twice in a row. Never loop or re-transcribe earlier sentences.\n"
@@ -611,7 +615,7 @@ LENGTH & COVERAGE TARGET:
 
 STRICT QUALITY RULES:
 1. SCRIPT PURITY & CLEAN BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Write smooth, grammatical, executive Myanmar prose with properly joined Burmese words (no syllable-by-syllable spaces).
-2. ADVISORY FINANCE TERM NORMALIZATION & NO PHONETIC TRANSLITERATION: Silently correct obvious ASR mishearings into proper corporate English terms (e.g., capes→CAPEX, DVI→Power BI/BI, save miss/semi-miss→Sales Mix, receiver→Receivables, focus→Forecast, retry→Retail, PRN/P N→P&L, G&R/GNA→G&A, မန်နေဂျင်ယာ့ဒ်→Management, Performance Management = လုပ်ငန်းစွမ်းဆောင်ရည် စီမံခန့်ခွဲမှု, NOT ဖျော်ဖြေမှု). KEEP ALL standard English accounting, finance, tax, audit, valuation, and advisory terms in clean English instead of phonetic Burmese transliteration (e.g., write 'Finished Goods', NOT 'ဖ်နက် ကွတ်စ်'; 'Journal Entry', NOT 'ဂျာနယ်အက်ထရီ'; 'Manual', NOT 'မန်နျူရယ်'; 'Inventory', NOT 'အင်ဗင်တရီ'; and keep P&L, Balance Sheet, Cash Flow, Trial Balance, General Ledger, Opening/Closing Balance, WIP, COGS, WAC, FIFO, NRV, PPE Register, CAPEX, OPEX, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Impairment, AR/AP/DSO/DPO/DIO, Working Capital, Bank Reconciliation, WHT, CT, CIT, SGT, License Fee, Overhead, EBITDA, EBIT, DCF, WACC, NPV, IRR, EV, Due Diligence, Feasibility Study, M&A, JV, IFRS/IAS, Internal Control, SoD, KPI, ERP in English). Proofread Burmese spelling carefully (e.g., 'ထည့်ရန်' NOT 'ထ်ထည့်ရန်', 'စက်ယန္တရား' NOT 'စက်ယတရား', 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ').
+2. ADVISORY FINANCE TERM NORMALIZATION & NO PHONETIC TRANSLITERATION: Normalize 'Overdraft (O/T)' -> 'Bank Overdraft (OD)' and 'Carrying Inward' -> 'Carriage Inward'. Silently correct obvious ASR mishearings into proper corporate English terms (e.g., capes→CAPEX, DVI→Power BI/BI, save miss/semi-miss→Sales Mix, receiver→Receivables, focus→Forecast, retry→Retail, PRN/P N→P&L, G&R/GNA→G&A, မန်နေဂျင်ယာ့ဒ်→Management, Performance Management = လုပ်ငန်းစွမ်းဆောင်ရည် စီမံခန့်ခွဲမှု, NOT ဖျော်ဖြေမှု). KEEP ALL standard English accounting, finance, tax, audit, valuation, and advisory terms in clean English instead of phonetic Burmese transliteration (e.g., write 'Finished Goods', NOT 'ဖ်နက် ကွတ်စ်'; 'Journal Entry', NOT 'ဂျာနယ်အက်ထရီ'; 'Manual', NOT 'မန်နျူရယ်'; 'Inventory', NOT 'အင်ဗင်တရီ'; and keep P&L, Balance Sheet, Cash Flow, Trial Balance, General Ledger, Opening/Closing Balance, WIP, COGS, WAC, FIFO, NRV, PPE Register, CAPEX, OPEX, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Impairment, AR/AP/DSO/DPO/DIO, Working Capital, Bank Reconciliation, WHT, CT, CIT, SGT, License Fee, Overhead, EBITDA, EBIT, DCF, WACC, NPV, IRR, EV, Due Diligence, Feasibility Study, M&A, JV, IFRS/IAS, Internal Control, SoD, KPI, ERP in English). Proofread Burmese spelling carefully (e.g., 'ထည့်ရန်' NOT 'ထ်ထည့်ရန်', 'စက်ယန္တရား' NOT 'စက်ယတရား', 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ').
 3. MYANMAR UNIT & FIGURE SANITY CHECK: Carefully distinguish Myanmar monetary units: သိန်း (lakhs = 100,000), သန်း (million = 1,000,000), and ဘီလီယံ (billion = 1,000,000,000). Cross-check figures against the meeting's overall scale (e.g., if annual revenue is ~90B–96B or annual G&A is ~7.8B, a monthly figure of '1,300' is far more likely '1,300 သိန်း (0.13B)' than '1.3B'). If the unit or a count conflicts across the transcript (e.g., 6 vs 8 vehicles), explicitly flag it as '(ယူနစ်/ကိန်းဂဏန်း ပြန်လည်အတည်ပြုရန်)' instead of guessing.
 4. NO GENERIC SUMMARY: Do NOT write vague 2-sentence summaries. Synthesize the entire arc of the meeting from beginning to end—why the meeting happened, every major topic debated, key figures/amounts/percentages/dates, root causes/blockers, major conclusions, and what happens next.
 5. HYPER-SPECIFIC "discussions": FORBIDDEN to write vague bullets like "ဘတ်ဂျက်ကိစ္စ ဆွေးနွေးခဲ့သည်" or "လုပ်ငန်းစဉ်များ သုံးသပ်ခဲ့သည်". Every single bullet MUST follow this standard:
