@@ -68,7 +68,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.7")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.8")
 
 
 @app.exception_handler(Exception)
@@ -148,16 +148,86 @@ def parse_ts_to_sec(ts: str) -> int:
     return parts[0] if parts else 0
 
 
+def _repair_json_text(text: str) -> str:
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    # Remove trailing commas before closing brace/bracket
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    # Insert missing comma between adjacent quoted array/object elements across newlines
+    s = re.sub(r'(")\s*\n\s*(")', r'\1,\n\2', s)
+    s = re.sub(r'([}\]])\s*\n\s*([{\[\"])', r'\1,\n\2', s)
+    s = re.sub(r'(")\s*\n\s*([{\[])', r'\1,\n\2', s)
+    # Re-remove any accidental trailing comma before closing bracket/brace
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
 def parse_json_safe(raw_text: str) -> Dict[str, Any]:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip(), flags=re.IGNORECASE)
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            return json.loads(cleaned[start : end + 1])
-        raise
+    candidates = [cleaned]
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        sub = cleaned[start : end + 1]
+        candidates.append(sub)
+        candidates.append(_repair_json_text(sub))
+    else:
+        candidates.append(_repair_json_text(cleaned))
+
+    last_exc: Optional[json.JSONDecodeError] = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError as exc:
+            last_exc = exc
+            continue
+    # Final pass: remove trailing commas only on outermost slice without newline comma injection
+    if start != -1 and end > start:
+        sub_tc = re.sub(r",\s*([}\]])", r"\1", cleaned[start : end + 1])
+        try:
+            obj = json.loads(sub_tc, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise json.JSONDecodeError("Empty or non-object JSON response", cleaned, 0)
+
+
+def _fallback_notes_from_raw(raw_text: str, title_hint: str) -> Dict[str, Any]:
+    """Never crash a finished long-audio transcription if JSON formatting breaks."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip(), flags=re.IGNORECASE)
+    title_match = re.search(r'"title"\s*:\s*"((?:\\.|[^"\\])*)"', cleaned)
+    sum_match = re.search(r'"summary"\s*:\s*"((?:\\.|[^"\\])*)"', cleaned, flags=re.DOTALL)
+    title = title_match.group(1) if title_match else title_hint
+    if sum_match:
+        summary = sum_match.group(1).replace("\\n", "\n").replace('\\"', '"')
+    else:
+        # Strip JSON wrapper characters so user still sees readable text
+        summary = re.sub(r'[{}\[\]"]+', " ", cleaned)
+        summary = re.sub(r"\s+", " ", summary).strip()[:2500]
+    disc_items: List[str] = []
+    disc_block = re.search(r'"discussions"\s*:\s*\[(.*)', cleaned, flags=re.DOTALL)
+    if disc_block:
+        for m in re.finditer(r'"((?:\\.|[^"\\]){8,})"', disc_block.group(1)):
+            val = m.group(1).replace("\\n", " ").replace('\\"', '"').strip()
+            if val in ("decisions", "actionItems", "keyTerms", "title", "output", "summary"):
+                break
+            disc_items.append(val)
+            if len(disc_items) >= 30:
+                break
+    return {
+        "title": title,
+        "output": {
+            "summary": summary or "Summary formatting had an issue; please use Switch Mode or re-summarize from the saved transcript.",
+            "discussions": disc_items,
+            "decisions": [],
+            "actionItems": [],
+            "keyTerms": [],
+        },
+    }
 
 
 ALLOWED_SCRIPT_RE = re.compile(
@@ -760,7 +830,32 @@ Return valid JSON ONLY:
             ),
         )
     )
-    data = parse_json_safe(resp.text or "{}")
+    raw_resp_text = resp.text or "{}"
+    try:
+        data = parse_json_safe(raw_resp_text)
+    except json.JSONDecodeError:
+        retry_prompt = (
+            prompt
+            + "\n\nCRITICAL JSON FORMATTING RETRY: Your previous output had a JSON syntax error. "
+            "Return strictly valid RFC-8259 JSON ONLY. Escape any double quotes inside strings as \\\", "
+            "include commas between ALL array elements and object fields, and avoid trailing commas."
+        )
+        retry_resp = call_with_retry(
+            lambda model_name: client.models.generate_content(
+                model=model_name,
+                contents=retry_prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    max_output_tokens=16384,
+                    response_mime_type="application/json",
+                ),
+            )
+        )
+        retry_text = retry_resp.text or raw_resp_text
+        try:
+            data = parse_json_safe(retry_text)
+        except json.JSONDecodeError:
+            data = _fallback_notes_from_raw(retry_text, title_hint)
     out = data.get("output", data)
 
     def _clean_item(val: Any) -> Any:
