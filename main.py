@@ -1,4 +1,6 @@
 import hmac
+import io
+from datetime import datetime
 import json
 import os
 import re
@@ -18,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 try:
     import sentry_sdk
@@ -66,7 +68,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.5")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.6")
 
 
 @app.exception_handler(Exception)
@@ -1050,3 +1052,284 @@ def resummarize(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     transcript_dicts = [s.model_dump() for s in req.transcript]
     return synthesize_notes(client, transcript_dicts, req.mode, req.title or "Meeting Note")
+
+
+class ExportDocxRequest(BaseModel):
+    title: str = "Minuta Note"
+    mode: Literal["meeting", "summary", "lecture"] = "meeting"
+    duration_text: str = "00:00"
+    output: Dict[str, Any] = {}
+    transcript: List[Dict[str, Any]] = []
+    transcript_only: bool = False
+
+
+def _set_run_font(run, font_name: str = "Noto Sans Myanmar", size_pt: float = 10.5, bold: bool = False, color_hex: str = "0F172A"):
+    from docx.shared import Pt, RGBColor
+    from docx.oxml.ns import qn
+
+    run.font.name = font_name
+    run.font.size = Pt(size_pt)
+    run.bold = bold
+    run.font.color.rgb = RGBColor.from_string(color_hex)
+    rPr = run._element.get_or_add_rPr()
+    rFonts = rPr.get_or_add_rFonts()
+    rFonts.set(qn("w:ascii"), font_name)
+    rFonts.set(qn("w:hAnsi"), font_name)
+    rFonts.set(qn("w:cs"), font_name)
+    rFonts.set(qn("w:eastAsia"), font_name)
+
+
+def _shade_paragraph(paragraph, fill_hex: str = "F8FAFC", left_border_hex: str = "4F46E5"):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    pPr = paragraph._p.get_or_add_pPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    pPr.append(shd)
+    pBdr = OxmlElement("w:pBdr")
+    left = OxmlElement("w:left")
+    left.set(qn("w:val"), "single")
+    left.set(qn("w:sz"), "18")
+    left.set(qn("w:space"), "8")
+    left.set(qn("w:color"), left_border_hex)
+    pBdr.append(left)
+    pPr.append(pBdr)
+
+
+def _shade_cell(cell, fill_hex: str = "F1F5F9"):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    tcPr.append(shd)
+
+
+def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
+    from docx import Document
+    from docx.shared import Mm, Pt
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Mm(210)
+    section.page_height = Mm(297)
+    section.top_margin = Mm(15)
+    section.bottom_margin = Mm(15)
+    section.left_margin = Mm(14)
+    section.right_margin = Mm(14)
+
+    normal = doc.styles["Normal"]
+    normal.font.name = "Noto Sans Myanmar"
+    normal.font.size = Pt(10.5)
+    rFonts = normal.element.get_or_add_rPr().get_or_add_rFonts()
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rFonts.set(qn(attr), "Noto Sans Myanmar")
+
+    mode_labels = {
+        "meeting": "MEETING NOTE",
+        "lecture": "LECTURE NOTE",
+        "summary": "GENERAL SUMMARY",
+    }
+    label = "FULL TRANSCRIPT" if req.transcript_only else mode_labels.get(req.mode, "MEETING NOTE")
+
+    p_brand = doc.add_paragraph()
+    p_brand.paragraph_format.space_before = Pt(0)
+    p_brand.paragraph_format.space_after = Pt(2)
+    _set_run_font(p_brand.add_run(f"MINUTA · {label}"), size_pt=8.5, bold=True, color_hex="4F46E5")
+
+    p_title = doc.add_paragraph()
+    p_title.paragraph_format.space_before = Pt(0)
+    p_title.paragraph_format.space_after = Pt(4)
+    _set_run_font(p_title.add_run(req.title or "Minuta Note"), size_pt=16, bold=True, color_hex="0F172A")
+
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    p_meta = doc.add_paragraph()
+    p_meta.paragraph_format.space_before = Pt(0)
+    p_meta.paragraph_format.space_after = Pt(10)
+    _set_run_font(
+        p_meta.add_run(f"Duration: {req.duration_text}   •   Exported: {date_str}"),
+        size_pt=9,
+        color_hex="475569",
+    )
+    # Bottom indigo divider under header
+    pBdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), "12")
+    bottom.set(qn("w:space"), "4")
+    bottom.set(qn("w:color"), "4F46E5")
+    pBdr.append(bottom)
+    p_meta._p.get_or_add_pPr().append(pBdr)
+
+    def add_section_heading(text: str):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(12)
+        p.paragraph_format.space_after = Pt(5)
+        p.paragraph_format.keep_with_next = True
+        _set_run_font(p.add_run(text), size_pt=11.5, bold=True, color_hex="1E293B")
+        bdr = OxmlElement("w:pBdr")
+        bot = OxmlElement("w:bottom")
+        bot.set(qn("w:val"), "single")
+        bot.set(qn("w:sz"), "4")
+        bot.set(qn("w:space"), "2")
+        bot.set(qn("w:color"), "CBD5E1")
+        bdr.append(bot)
+        p._p.get_or_add_pPr().append(bdr)
+
+    if not req.transcript_only:
+        out = req.output or {}
+        summary = str(out.get("summary") or "").strip()
+        if summary:
+            sum_heading = "Lecture Overview" if req.mode == "lecture" else "Executive Summary"
+            add_section_heading(sum_heading)
+            p_sum = doc.add_paragraph()
+            p_sum.paragraph_format.left_indent = Mm(3)
+            p_sum.paragraph_format.space_before = Pt(4)
+            p_sum.paragraph_format.space_after = Pt(8)
+            p_sum.paragraph_format.line_spacing = 1.45
+            _shade_paragraph(p_sum, fill_hex="F8FAFC", left_border_hex="4F46E5")
+            _set_run_font(p_sum.add_run(summary), size_pt=10.5, color_hex="0F172A")
+
+        discussions = [str(d).strip() for d in (out.get("discussions") or []) if str(d).strip()]
+        if discussions:
+            pts_heading = (
+                "Key Concepts & Examples"
+                if req.mode == "lecture"
+                else ("Key Takeaways" if req.mode == "summary" else "Key Points")
+            )
+            add_section_heading(pts_heading)
+            for item in discussions:
+                p = doc.add_paragraph(style="List Bullet")
+                p.paragraph_format.space_before = Pt(1)
+                p.paragraph_format.space_after = Pt(4)
+                p.paragraph_format.line_spacing = 1.4
+                m = re.match(r"^\[([^\]]+)\]\s*(.*)$", item, flags=re.S)
+                if m:
+                    _set_run_font(p.add_run(f"{m.group(1).strip()}: "), size_pt=10.2, bold=True, color_hex="0F172A")
+                    _set_run_font(p.add_run(m.group(2).strip()), size_pt=10.2, color_hex="334155")
+                else:
+                    _set_run_font(p.add_run(item), size_pt=10.2, color_hex="334155")
+
+        if req.mode == "meeting":
+            decisions = [str(d).strip() for d in (out.get("decisions") or []) if str(d).strip()]
+            if decisions:
+                add_section_heading("Key Decisions")
+                for d in decisions:
+                    p = doc.add_paragraph()
+                    p.paragraph_format.left_indent = Mm(3)
+                    p.paragraph_format.space_before = Pt(2)
+                    p.paragraph_format.space_after = Pt(4)
+                    p.paragraph_format.line_spacing = 1.4
+                    _shade_paragraph(p, fill_hex="ECFDF5", left_border_hex="059669")
+                    _set_run_font(p.add_run(d), size_pt=10.2, color_hex="064E3B")
+
+            actions = out.get("actionItems") or []
+            if actions:
+                add_section_heading("Action Items")
+                table = doc.add_table(rows=1, cols=3)
+                table.style = "Table Grid"
+                headers = [("Owner", Mm(40)), ("Task", Mm(108)), ("Deadline", Mm(34))]
+                hdr_cells = table.rows[0].cells
+                for idx, (htxt, hwidth) in enumerate(headers):
+                    hdr_cells[idx].width = hwidth
+                    _shade_cell(hdr_cells[idx], "F1F5F9")
+                    p = hdr_cells[idx].paragraphs[0]
+                    p.paragraph_format.space_before = Pt(2)
+                    p.paragraph_format.space_after = Pt(2)
+                    _set_run_font(p.add_run(htxt), size_pt=9.5, bold=True, color_hex="334155")
+                for a in actions:
+                    row_cells = table.add_row().cells
+                    owner = str(a.get("owner") or "-")
+                    task = str(a.get("task") or a.get("item") or "-")
+                    deadline = str(a.get("deadline") or a.get("due") or "TBD")
+                    vals = [(owner, True), (task, False), (deadline, False)]
+                    for idx, (val, is_bold) in enumerate(vals):
+                        row_cells[idx].width = headers[idx][1]
+                        p = row_cells[idx].paragraphs[0]
+                        p.paragraph_format.space_before = Pt(2)
+                        p.paragraph_format.space_after = Pt(2)
+                        p.paragraph_format.line_spacing = 1.35
+                        _set_run_font(p.add_run(val), size_pt=9.5, bold=is_bold, color_hex="0F172A")
+
+        elif req.mode == "lecture":
+            terms = out.get("keyTerms") or []
+            if terms:
+                add_section_heading("Key Terms & Definitions")
+                for t in terms:
+                    p = doc.add_paragraph(style="List Bullet")
+                    p.paragraph_format.space_after = Pt(3)
+                    _set_run_font(p.add_run(f"{t.get('term', '')}: "), size_pt=10.2, bold=True, color_hex="0F172A")
+                    _set_run_font(p.add_run(str(t.get("definition", ""))), size_pt=10.2, color_hex="334155")
+
+            tips = [str(x).strip() for x in (out.get("examTips") or []) if str(x).strip()]
+            if tips:
+                add_section_heading("Exam Tips & Watch-Outs")
+                for tip in tips:
+                    p = doc.add_paragraph()
+                    p.paragraph_format.left_indent = Mm(3)
+                    p.paragraph_format.space_after = Pt(4)
+                    _shade_paragraph(p, fill_hex="ECFDF5", left_border_hex="059669")
+                    _set_run_font(p.add_run(tip), size_pt=10.2, color_hex="064E3B")
+
+            self_check = out.get("selfCheck") or []
+            if self_check:
+                add_section_heading("Quick Self-Check")
+                for idx, item in enumerate(self_check, 1):
+                    p = doc.add_paragraph()
+                    p.paragraph_format.space_after = Pt(4)
+                    if isinstance(item, dict):
+                        q = str(item.get("q") or item.get("question") or "")
+                        a = str(item.get("a") or item.get("answer") or "")
+                        _set_run_font(p.add_run(f"{idx}. {q}"), size_pt=10.2, bold=True, color_hex="0F172A")
+                        if a:
+                            p_a = doc.add_paragraph()
+                            p_a.paragraph_format.left_indent = Mm(5)
+                            p_a.paragraph_format.space_after = Pt(4)
+                            _set_run_font(p_a.add_run(f"→ {a}"), size_pt=9.8, color_hex="334155")
+                    else:
+                        _set_run_font(p.add_run(f"{idx}. {item}"), size_pt=10.2, color_hex="0F172A")
+    else:
+        for seg in req.transcript or []:
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(2)
+            p.paragraph_format.line_spacing = 1.25
+            t_str = str(seg.get("time") or "")
+            s_str = str(seg.get("speaker") or "")
+            txt = str(seg.get("text") or "")
+            _set_run_font(p.add_run(f"[{t_str}] {s_str}: "), size_pt=9, bold=True, color_hex="3730A3")
+            _set_run_font(p.add_run(txt), size_pt=9, color_hex="0F172A")
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@app.post("/api/export-docx")
+def export_docx(
+    req: ExportDocxRequest,
+    x_passcode: Optional[str] = Header(default=None),
+):
+    verify_passcode(x_passcode)
+    try:
+        docx_bytes = _build_real_docx_bytes(req)
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="python-docx is not installed on the server. Add python-docx to requirements.txt.",
+        ) from exc
+    safe_base = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (req.title or "minuta_note")).strip()[:60] or "minuta_note"
+    filename = f"{safe_base}_Transcript.docx" if req.transcript_only else f"{safe_base}.docx"
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
