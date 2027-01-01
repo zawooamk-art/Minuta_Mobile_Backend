@@ -68,7 +68,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.11")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.12")
 
 
 @app.exception_handler(Exception)
@@ -113,6 +113,7 @@ class TranscriptSegment(BaseModel):
 class SummarizeRequest(BaseModel):
     transcript: List[TranscriptSegment]
     mode: Literal["meeting", "summary", "lecture"] = "meeting"
+    language: Literal["bilingual", "my", "en"] = "bilingual"
     title: Optional[str] = None
 
 
@@ -672,7 +673,7 @@ def transcribe_chunk(
             pass
 
 
-def synthesize_notes(client: genai.Client, transcript: List[Dict[str, str]], mode: str, title_hint: str) -> Dict[str, Any]:
+def synthesize_notes(client: genai.Client, transcript: List[Dict[str, str]], mode: str, title_hint: str, language: str = "bilingual") -> Dict[str, Any]:
     full_text = "\n".join(f"[{t['time']}] {t['speaker']}: {t['text']}" for t in transcript)
     seg_count = len(transcript)
     last_time = transcript[-1]["time"] if transcript else "00:00:00"
@@ -818,6 +819,26 @@ Return valid JSON ONLY:
     "actionItems": []
   }}
 }}"""
+
+    if language == "en":
+        lang_override = (
+            "\n\nOUTPUT LANGUAGE (STRICT — HIGHEST PRIORITY): Write EVERY single field "
+            "(title, summary, discussions, decisions, actionItems, keyTerms, examTips, selfCheck) "
+            "strictly in clear, natural, professional ENGLISH ONLY. "
+            "Do NOT write Burmese/Myanmar script (except unavoidable proper names if strictly needed)."
+        )
+    elif language == "my":
+        lang_override = (
+            "\n\nOUTPUT LANGUAGE (STRICT — HIGHEST PRIORITY): Write EVERY single field "
+            "in clear, natural Myanmar Unicode (Burmese), keeping only standard proper nouns, "
+            "acronyms, or essential technical terms in English."
+        )
+    else:
+        lang_override = (
+            "\n\nOUTPUT LANGUAGE: Write natural Myanmar Unicode paired with clean English "
+            "technical, business, finance, and academic terms (bilingual MM + EN)."
+        )
+    prompt = prompt + lang_override
 
     resp = call_with_retry(
         lambda model_name: client.models.generate_content(
@@ -993,7 +1014,7 @@ def process_job_worker(
             job["transcript"] = all_transcript
 
         job["stage"] = "summarizing"
-        synth = synthesize_notes(client, all_transcript, mode, filename)
+        synth = synthesize_notes(client, all_transcript, mode, filename, language=language)
         job["title"] = synth["title"]
         job["output"] = synth["output"]
         job["stage"] = "completed"
@@ -1337,7 +1358,7 @@ def resummarize(
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     transcript_dicts = [s.model_dump() for s in req.transcript]
-    return synthesize_notes(client, transcript_dicts, req.mode, req.title or "Meeting Note")
+    return synthesize_notes(client, transcript_dicts, req.mode, req.title or "Meeting Note", language=req.language)
 
 
 class ExportDocxRequest(BaseModel):
