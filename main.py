@@ -68,7 +68,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.12")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.13")
 
 
 @app.exception_handler(Exception)
@@ -1267,13 +1267,14 @@ def _process_url_job_worker(
             mode=mode,
             language=language,
             filename=final_title,
-            user_gemini_key=x_gemini_key,
+            override_api_key=x_gemini_key,
         )
     except Exception as exc:
         job["stage"] = "error"
         job["error"] = str(exc)
         send_telegram_alert(
-            f"Minuta Alert — URL Job Failed ({mode})\nURL: {url[:180]}\nError: {type(exc).__name__}: {str(exc)[:500]}"
+            f"URL Job Failed ({mode})",
+            f"URL: {url[:180]}\nError: {type(exc).__name__}: {str(exc)[:500]}",
         )
         shutil.rmtree(work_dir, ignore_errors=True)
 
