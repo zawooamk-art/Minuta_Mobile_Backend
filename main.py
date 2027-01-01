@@ -8,8 +8,6 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -20,66 +18,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 
-try:
-    import sentry_sdk
-except ImportError:
-    sentry_sdk = None
-
-SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-SENTRY_ACTIVE = False
-if SENTRY_DSN and sentry_sdk is not None:
-    try:
-        sentry_sdk.init(
-            dsn=SENTRY_DSN,
-            traces_sample_rate=0.0,
-            environment=os.getenv("RENDER_ENV", "beta"),
-        )
-        SENTRY_ACTIVE = True
-    except Exception:
-        try:
-            sentry_sdk.init(dsn=SENTRY_DSN)
-            SENTRY_ACTIVE = True
-        except Exception as _sentry_err:
-            print(f"Sentry init skipped: {_sentry_err}")
-            SENTRY_ACTIVE = False
-
-
-def send_telegram_alert(title: str, details: str) -> None:
-    """Send a concise error alert to Telegram without ever breaking user requests."""
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
-        return
-    try:
-        text = f"🚨 Minuta Alert — {title}\n{details}"[:3800]
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        payload = urllib.parse.urlencode({
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": text,
-            "disable_web_page_preview": "true",
-        }).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=5):
-            pass
-    except Exception:
-        pass
-
-
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.8")
-
-
-@app.exception_handler(Exception)
-async def global_exception_handler(request, exc: Exception):
-    if SENTRY_ACTIVE:
-        sentry_sdk.capture_exception(exc)
-    send_telegram_alert(
-        f"500 Error ({request.method} {request.url.path})",
-        f"{type(exc).__name__}: {str(exc)[:600]}",
-    )
-    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+app = FastAPI(title="Minuta Backend", version="1.3.9")
 
 app.add_middleware(
     CORSMiddleware,
@@ -112,7 +53,7 @@ class TranscriptSegment(BaseModel):
 
 class SummarizeRequest(BaseModel):
     transcript: List[TranscriptSegment]
-    mode: Literal["meeting", "summary", "lecture"] = "meeting"
+    mode: Literal["meeting", "summary"] = "meeting"
     title: Optional[str] = None
 
 
@@ -236,13 +177,13 @@ ALLOWED_SCRIPT_RE = re.compile(
 SINGLE_WORD_REPEAT_RE = re.compile(r"(\S+)(?:\s+\1){3,}")
 PHRASE_REPEAT_RE = re.compile(r"(\S+(?:\s+\S+){1,6})(?:\s+\1){2,}")
 CONTIG_REPEAT_RE = re.compile(r"([\u1000-\u109F]{2,6})\1{3,}")
+RUNAWAY_DIGIT_RE = re.compile(r"(\d)\1{11,}")
 NOISY_SPK_TAG_RE = re.compile(
     r"\s*\((?:စကားပြော|အသံ|voice|speaking|audio|laughter|laughing|cackle|chuckle|giggle|sigh|cough|clearing throat|applause|music|noise)\)",
     re.IGNORECASE,
 )
 SPK_NUM_GENDER_RE = re.compile(r"^(Speaker\s*\d+)\s*\((Male|Female)\)$", re.IGNORECASE)
 SPK_TRAILING_STRAY_RE = re.compile(r"(\))\s*[a-zA-Z]{1,2}\s*$")
-RUNAWAY_DIGIT_RE = re.compile(r"(\d)\1{11,}")
 NESTED_TS_ONLY_RE = re.compile(r"^\[?\s*\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?\s*\]\s*")
 INLINE_STAGE_CUE_RE = re.compile(
     r"\[\s*(?:spoken\s+as\s+[^\]]+|laughs?|laughing|chuckles?|giggles?|sighs?|coughs?|applause|music|noise|clears?\s+throat|crosstalk)\s*\]\s*:?\s*",
@@ -263,12 +204,12 @@ def clean_text_artifacts(txt: str) -> str:
         return ""
     # Strip stray non-Myanmar/non-English scripts (Telugu, Gujarati, Lao, Arabic, Japanese, etc.)
     cleaned = ALLOWED_SCRIPT_RE.sub("", txt)
+    # Collapse runaway repeated digits/zeros (e.g., 1000000000000000...)
+    cleaned = RUNAWAY_DIGIT_RE.sub(lambda m: m.group(1) * 3 + "…", cleaned)
     # Collapse filler/word/phrase repetition loops (1 to 7 tokens)
     cleaned = SINGLE_WORD_REPEAT_RE.sub(r"\1 \1", cleaned)
     cleaned = PHRASE_REPEAT_RE.sub(r"\1", cleaned)
     cleaned = CONTIG_REPEAT_RE.sub(r"\1 \1", cleaned)
-    # Collapse runaway repeated digit loops (e.g., 1000000000000000...)
-    cleaned = RUNAWAY_DIGIT_RE.sub(r"\1\1\1", cleaned)
     # Collapse excessive spaces left by stripping
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
     return cleaned
@@ -320,6 +261,7 @@ def parse_transcript_lines(
     max_chunk_sec: int = CHUNK_SECONDS,
     gender_map: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, str]]:
+    # Allow 1-2 digits and optional spaces around ':' to match malformed stamps like '[00:1:02]' or '[05: 16]'
     ts_pat = r"\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,3})?"
     # Split inline merged turns (e.g. '... ။ [00:16:00] Speaker 2 (Female): ...')
     normalized_raw = re.sub(
@@ -337,7 +279,7 @@ def parse_transcript_lines(
         if ln.startswith("```"):
             continue
         m1 = with_speaker.match(ln)
-        # Prevent nested timestamp fragments like '[00:34:03] 4: 03]' from parsing as speaker='4'
+        # Do not treat a nested timestamp fragment like '[00:34:03] 4: 03]' as speaker='4'
         if m1 and m1.group(2).strip().isdigit():
             m1 = None
         m_sf = None if m1 else speaker_first.match(ln)
@@ -359,6 +301,7 @@ def parse_transcript_lines(
             txt = m2.group(2).strip()
         else:
             t_str, spk, txt = format_hhmmss(offset_sec), "Speaker", ln
+
         # Strip accidental double-stamped timestamps (e.g., '0: 08] ...' or '5: 16] Speaker 2 (Female)z ...')
         for _ in range(2):
             ts_only_m = NESTED_TS_ONLY_RE.match(txt)
@@ -371,6 +314,7 @@ def parse_transcript_lines(
             else:
                 break
 
+        # Strip accidental double-stamped speaker prefixes (with or without colon)
         nested_m = NESTED_TS_SPEAKER_RE.match(txt)
         if nested_m:
             if spk == "Speaker":
@@ -383,6 +327,7 @@ def parse_transcript_lines(
                     spk = sanitize_speaker_label(nested_nc.group(1), gender_map)
                 txt = txt[nested_nc.end():].strip()
 
+        # Also clean stray noise tags inside speaker-adjacent text start
         txt = INLINE_STAGE_CUE_RE.sub("", NOISY_SPK_TAG_RE.sub("", txt)).strip()
         txt = clean_text_artifacts(txt)
         if not txt:
@@ -398,7 +343,7 @@ def parse_transcript_lines(
 
 
 def probe_duration_sec(file_path: Path) -> int:
-    # 1) Standard container format duration
+    # 1) Try container format duration
     cmd = [
         "ffprobe",
         "-v", "error",
@@ -408,13 +353,13 @@ def probe_duration_sec(file_path: Path) -> int:
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     try:
-        val = float(res.stdout.strip())
+        val = float((res.stdout or "").strip())
         if val > 0:
-            return max(1, int(val))
+            return max(1, int(round(val)))
     except Exception:
         pass
 
-    # 2) Audio stream duration fallback (common for browser/mobile WebM)
+    # 2) Try stream-level duration (helps some WebM/MP4 files)
     cmd_stream = [
         "ffprobe",
         "-v", "error",
@@ -425,21 +370,29 @@ def probe_duration_sec(file_path: Path) -> int:
     ]
     res_s = subprocess.run(cmd_stream, capture_output=True, text=True, check=False)
     try:
-        val = float(res_s.stdout.strip())
+        val = float((res_s.stdout or "").strip())
         if val > 0:
-            return max(1, int(val))
+            return max(1, int(round(val)))
     except Exception:
         pass
 
-    # 3) Full decode duration fallback via ffmpeg -f null -
-    cmd_null = ["ffmpeg", "-i", str(file_path), "-f", "null", "-"]
+    # 3) Reliable fallback for MediaRecorder WebM chunks without header duration
+    cmd_null = [
+        "ffmpeg",
+        "-v", "info",
+        "-i", str(file_path),
+        "-vn",
+        "-f", "null",
+        "-",
+    ]
     res_n = subprocess.run(cmd_null, capture_output=True, text=True, check=False)
-    matches = re.findall(r"time=(\d{2}):(\d{2}):(\d{2}\.\d+)", res_n.stderr or "")
+    matches = re.findall(r"time=(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)", res_n.stderr or "")
     if matches:
-        hh, mm, ss = matches[-1]
-        total = int(hh) * 3600 + int(mm) * 60 + float(ss)
+        h, m, s = matches[-1]
+        total = int(h) * 3600 + int(m) * 60 + float(s)
         if total > 0:
-            return max(1, int(total))
+            return max(1, int(round(total)))
+
     return 0
 
 
@@ -621,13 +574,8 @@ def transcribe_chunk(
         "   - Fixed Assets & PPE: PPE, PPE Register, Asset List, CAPEX, OPEX, Depreciation, Accumulated Depreciation, Net Book Value (NBV), Useful Life, Residual Value, Revaluation, Impairment, Disposal, Capitalization, Machinery, Electrical Equipment, Intangible Assets, Goodwill, Amortization, Lease (IFRS 16).\n"
         "   - Working Capital, Treasury & Tax: Bank Overdraft (OD — never write 'Overdraft (O/T)'), Carriage Inward (never write 'Carrying Inward'), AR / DSO, AP / DPO, DIO, Cash Conversion Cycle (CCC), Bad Debt Provision, Aging Schedule, Credit Term, Bank Reconciliation, Petty Cash, FX Gain/Loss, Exchange Rate, Debt Servicing, Loan Covenant, Commercial Tax (CT), Corporate Income Tax (CIT), Withholding Tax (WHT), Specific Goods Tax (SGT), Transfer Pricing, License Fee, Legal Fee, Overhead.\n"
         "   - FP&A, Advisory & Valuation: Budget, Rolling Forecast, Variance Analysis, Sales Mix, Gross Profit (GP/GPM), Contribution Margin, Break-Even, EBITDA, EBIT, Net Profit Margin, ROE, ROA, ROIC, Debt-to-Equity, Current Ratio, Quick Ratio, DCF, WACC, Terminal Value, NPV, IRR, Payback Period, Enterprise Value (EV), Equity Value, EV/EBITDA, P/E, Due Diligence (FDD/LDD/TDD), Feasibility Study, M&A, Joint Venture (JV), SPA, Term Sheet, CFO, Internal Control, Key Control, Segregation of Duties (SoD), Risk Register, SOP, Reconciliation, KPI, ERP, Deadline, Due.\n"
-        "   - Academic & University Terms (keep clean English across ALL subjects—do NOT force finance meanings onto non-finance lectures):\n"
-        "     * Business, Economics & Management: GDP, Inflation, CPI, Fiscal Policy, Monetary Policy, Supply and Demand, Elasticity, Equilibrium, Marginal Cost, Opportunity Cost, Market Share, SWOT, PESTEL, Porter's Five Forces, KPI, OKR, CRM, Supply Chain, Logistics, Branding, Segmentation, Targeting, Positioning (STP), Conversion Rate, Retention, Churn, Leadership, Motivation, Organizational Behavior, Recruitment, Performance Appraisal.\n"
-        "     * IT, Software & Data: Algorithm, Data Structure, Database, SQL, NoSQL, API, REST, Backend, Frontend, Cloud Computing, Microservices, Deployment, Git, Repository, CI/CD, Machine Learning (ML), Deep Learning, Neural Network, Dataset, Overfitting, Accuracy, Precision, Recall, Cybersecurity, Encryption, Authentication, Authorization, Token, OAuth, Latency, Bandwidth.\n"
-        "     * Research, Statistics & Law: Hypothesis, Null Hypothesis, Literature Review, Methodology, Qualitative, Quantitative, Sample Size, Population, Correlation, Regression, P-value, Standard Deviation, Variance, Confidence Interval, Bias, Plagiarism, Citation, APA, Statute, Tort, Liability, Contract, Jurisdiction, Precedent, Intellectual Property (IP), Copyright, Compliance.\n"
-        "     * Science, Engineering & Medicine: Thermodynamics, Voltage, Current, Resistance, Frequency, Torque, Catalyst, Molecule, Equilibrium, Anatomy, Physiology, Diagnosis, Symptom, Pathology, Pharmacology, Dosage, Side Effect, Contraindication, Hypertension, Diabetes, Antibiotic, Vaccine, Immunity, Vital Signs, Clinical Trial.\n"
         "4. NATURAL JOINED BURMESE SPACING: Write natural, properly joined Myanmar words—NEVER put spaces between every syllable. Correct: 'အရောင်းပမာဏ တိုးတက်လာပါတယ်'. Wrong: 'အ ရောင်း ပ မာ ဏ တိုး တက် လာ ပါ တယ်'. Add spaces ONLY at natural phrase boundaries or around English terms/numbers.\n"
-        "5. NO REPETITIONS OR LOOPS: Never repeat the same filler word (e.g., 'ဟုတ်') or short phrase (e.g., 'အဲ့ဒီလိုမျိုး လေး ပေါ့ ။') more than twice in a row. Never loop or re-transcribe earlier sentences.\n"
+        "5. NO REPETITIONS OR LOOPS: Never repeat the same filler word (e.g., 'ဟုတ်') or short phrase (e.g., 'အဲ့ဒီလိုမျိုး လေး ပေါ့ ။') more than twice in a row. Never loop digits/zeros (e.g. write '1,000,000' or 'တစ်သန်း', never runaway zeros). Never loop or re-transcribe earlier sentences.\n"
         "6. STRICT SPEAKER DIARIZATION (CRITICAL):\n"
         "   - Listen carefully to vocal pitch, gender, timbre, speaking pace, and role cues to separate EVERY distinct speaker.\n"
         "   - Start a NEW line with a new timestamp EVERY time the speaker changes (never merge two speakers' dialogue or Q&A into one line, even for short interjections like 'ဟုတ်ကဲ့' or follow-up questions).\n"
@@ -635,10 +583,10 @@ def transcribe_chunk(
         "   - Pay special attention to separating DIFFERENT SAME-GENDER voices during Q&A or back-and-forth (e.g., if two men converse, label them 'Speaker 1 (Male)' and 'Speaker 3 (Male)'—do NOT merge both into Speaker 1).\n"
         "   - NEVER add filler words like '(စကားပြော)' to speaker labels, and NEVER change a speaker's gender tag mid-meeting.\n"
         "   - Do NOT default every line to 'Speaker 1' unless only one person actually speaks throughout the chunk.\n"
-        f"7. TIMESTAMPS: Always use [HH:MM:SS] starting from up to [{format_hhmmss(max_chunk_sec)}] (do NOT put minutes in the hours slot). Never invent timestamps past the chunk end.\n"
+        f"7. TIMESTAMPS: Always use strict 2-digit [HH:MM:SS] format starting from up to [{format_hhmmss(max_chunk_sec)}] (do NOT put minutes in the hours slot). Never invent timestamps past the chunk end.\n"
         "8. OUTPUT FORMAT (one speaker turn per line):\n"
-        " Speaker 1 (Male): Exact verbatim spoken words\n"
-        " Speaker 2 (Female): Next speaker's exact words\n"
+        "   Speaker 1 (Male): Exact verbatim spoken words\n"
+        "   Speaker 2 (Female): Next speaker's exact words\n"
     )
     if speaker_roster:
         prompt += (
@@ -700,7 +648,7 @@ STRICT QUALITY RULES:
    - State specifically WHAT happened, WHO raised or argued what (speaker/role if mentioned), EXACT figures/names/systems/documents/timelines mentioned, the root cause or risk identified, and the conclusion or open question.
    - Include concrete detail from EVERY major section of the transcript (beginning, middle, and end).
 6. SPECIFIC 'decisions' & 'actionItems':
-   - 'decisions': Record every clear approval, rejection, rule change, policy direction, or agreement with exact scope/numbers/conditions.
+   - 'decisions': Record ONLY actual organizational approvals, rejections, rule changes, policy directions, or formal group agreements with exact scope/numbers/conditions. If this recording is a webinar, lecture, training, or advisory talk, do NOT frame a speaker's general advice or principles as 'သဘောတူဆုံးဖြတ်ခဲ့သည်။' — either omit them or clearly state them as speaker recommendations/principles (e.g., 'အကြံပြုထားသည်မှာ...').
    - 'actionItems': Extract every actionable next step mentioned or implied. 'owner' MUST be the exact person/team/role named (or 'To Confirm' if genuinely unnamed). 'task' MUST be concrete and executable—specify exact document, system, report, check, or follow-up (NEVER write generic phrases like 'ဆက်လက်ဆောင်ရွက်ရန်' or 'ပြင်ဆင်ရန်'). 'deadline' MUST state the exact date/day/timeframe mentioned (or 'TBD').
 7. FACTUAL DISCIPLINE: Never invent names, numbers, or deadlines not grounded in the transcript.
 
@@ -718,76 +666,11 @@ Return valid JSON ONLY:
     "actionItems": [{{"owner": "Exact Owner/Team", "task": "Concrete specific deliverable/action in smooth Myanmar", "deadline": "Exact date/timeframe or TBD"}}]
   }}
 }}"""
-    elif mode == "lecture":
-        if seg_count >= 120:
-            depth_guide = (
-                "This is a LONG lecture/webinar/training. Write a thorough 3–4 paragraph Overview. "
-                "Extract 12–20 specific study bullets in 'discussions'. "
-                "Extract 6–10 'keyTerms' (important English/technical terms with concise Myanmar definitions). "
-                "Extract any genuine warnings/common mistakes in 'examTips' (empty [] if none). "
-                "Write 4–5 active-recall 'selfCheck' study questions grounded strictly in the lecture."
-            )
-        elif seg_count >= 40:
-            depth_guide = (
-                "This is a MEDIUM-length lecture/webinar/training. Write a clear 2–3 paragraph Overview. "
-                "Extract 8–14 specific study bullets in 'discussions'. "
-                "Extract 4–7 'keyTerms'. "
-                "Extract any genuine warnings/common mistakes in 'examTips' (empty [] if none). "
-                "Write 3–4 active-recall 'selfCheck' study questions grounded strictly in the lecture."
-            )
-        else:
-            depth_guide = (
-                "This is a SHORT lecture/tutorial/training clip. Keep it crisp and uncluttered! "
-                "Write a focused 1–2 paragraph Overview. "
-                "Extract 4–8 specific study bullets in 'discussions'. "
-                "Extract 2–4 genuinely useful 'keyTerms' (important terms/brand concepts with concise Myanmar definitions). "
-                "Leave 'examTips' as [] unless the speaker explicitly warns against a mistake. "
-                "Leave 'selfCheck' as [] (or at most 1–2 simple questions if clearly educational)."
-            )
-
-        prompt = f"""You are an expert Myanmar academic & business educator. Convert the bilingual lecture/webinar/training transcript below (approx. duration {last_time}, {seg_count} utterances) into a structured, study-ready **Lecture / Webinar Note** (NOT a meeting note).
-
-LENGTH & COVERAGE TARGET:
-{depth_guide}
-
-STRICT RULES FOR LECTURE / WEBINAR NOTE:
-1. NO MEETING-NOTE LANGUAGE: Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'ဆွေးနွေးထားပါသည်', 'သဘောတူဆုံးဖြတ်ခဲ့သည်။'. Write naturally as educational/training notes (e.g., 'ဤသင်ခန်းစာတွင် ... ကို ရှင်းလင်းဖော်ပြထားပါသည်။', '... ကို လေ့ကျင့်သင်ကြားပေးထားပါသည်။').
-2. SCRIPT PURITY, ENGLISH FINANCE TERMS & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English technical/academic/brand/financial terms. Keep standard English academic terms across ALL disciplines (economics, management, marketing, IT/AI, statistics/research, law, engineering, medicine/health) as well as accounting, finance, tax, audit, valuation, and advisory terms (e.g., Finished Goods, Journal Entry, COGS, WAC, PPE Register, Opening/Closing Balance, NBV, Accumulated Depreciation, EBITDA, DCF, WACC, NPV, IRR, Due Diligence, IFRS, Internal Control, SoD, WHT, CT, CIT, ERP) in clean English rather than phonetic Burmese transliteration. Do not leak foreign scripts. Double-check Burmese spelling and complete words (e.g., 'အဓိကထား', 'ကလိုင်းယင့်', 'စာရင်းမှတ်တမ်းများ', 'ထည့်ရန်', 'စက်ယန္တရား').
-3. ACCURATE TAGS IN "discussions":
-   - Use '[Key Concept]' for core ideas/principles.
-   - Use '[Rule/Formula]' ONLY for exact rules, conditions, exceptions, or formulas.
-   - Use '[Framework]' ONLY when the speaker presents a real named model or step-by-step method (do NOT tag a general training goal as '[Framework]').
-   - Use '[Example]' for concrete examples, numbers, or case studies.
-   - Use '[Practical Takeaway]' for actionable advice or how to apply the lesson.
-4. STUDENT VALUE FIELDS:
-   - 'keyTerms': array of {{"term": "Exact English/Technical Term", "definition": "Short, clear Myanmar explanation strictly from the lecture"}}.
-   - 'examTips': array of strings for explicit warnings, common mistakes, or "don't confuse X with Y" points stated by the speaker (return [] if none).
-   - 'selfCheck': array of {{"q": "Short active-recall study question grounded strictly in the lecture", "a": "Concise 1–2 line grounded Myanmar answer"}} objects (return [] for very short clips).
-5. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
-6. FACTUAL DISCIPLINE: Never invent facts, definitions, formulas, or exam tips not grounded in the transcript.
-
-Title hint: {title_hint}
-Full Transcript:
-{full_text}
-
-Return valid JSON ONLY:
-{{
-  "title": "Descriptive lecture/webinar topic title",
-  "output": {{
-    "summary": "Clear Myanmar Overview of what is taught and the main learning outcomes",
-    "discussions": ["[Key Concept] ...", "[Example] ...", "[Practical Takeaway] ..."],
-    "keyTerms": [{{"term": "Technical Term", "definition": "Concise Myanmar meaning"}}],
-    "examTips": [],
-    "selfCheck": [],
-    "decisions": [],
-    "actionItems": []
-  }}
-}}"""
     else:
         if seg_count >= 120:
-            depth_guide = "This is a LONG recording. Write a rich, clear 3–4 paragraph overview capturing the entire storyline/argument and all key facts, figures, and conclusions. Extract 10–18 specific key-point bullets covering beginning, middle, and end."
+            depth_guide = "This is a LONG recording (30+ min / webinar / lecture). Write a rich, thorough 3–4 paragraph Executive Summary capturing the full arc, major frameworks, key comparisons, and core conclusions. You MUST extract 12–18 detailed, information-dense takeaway bullets (3–5 lines each) covering beginning, middle, and end—preserving EXACT figures, ratios, rules, named examples, and comparisons rather than compressing them into 1-line summaries."
         elif seg_count >= 40:
-            depth_guide = "This is a MEDIUM-length recording. Write a clear 2–3 paragraph overview covering the core message, facts, and takeaways. Extract 6–12 specific key-point bullets."
+            depth_guide = "This is a MEDIUM-length recording. Write a clear 2–3 paragraph overview covering the core message, facts, and takeaways. Extract 6–12 detailed key-point bullets (2–3 lines each) with exact numbers and examples."
         else:
             depth_guide = "This is a SHORT recording (e.g., news clip, video, podcast segment, lecture, or voice note). Write a crisp, informative 1–2 paragraph summary covering every important fact and takeaway without padding. Extract 3–8 specific key-point bullets."
 
@@ -797,9 +680,9 @@ LENGTH & COVERAGE TARGET:
 {depth_guide}
 
 STRICT RULES FOR GENERAL SUMMARY:
-1. NO MEETING-NOTE LANGUAGE (CRITICAL): Do NOT frame this as a meeting unless the transcript is explicitly an organizational meeting. Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'တင်ပြခဲ့သည်', 'အစည်းအဝေးဆုံးဖြတ်ချက်', or ending the title with 'ဆွေးနွေးချက်'. Instead, write naturally as a factual summary of the audio/video/news/talk (e.g., 'ယခု အသံဖိုင်/သတင်းတွင် ...', '... ဟု ဖော်ပြထားသည်။', '... ဖြစ်ပေါ်လျက်ရှိသည်။').
+1. NO MEETING-NOTE LANGUAGE (CRITICAL): Do NOT frame this as a meeting unless the transcript is explicitly an organizational meeting. Strictly AVOID phrases like 'ယခု အစည်းအဝေးတွင်', 'ဆွေးနွေးခဲ့ကြသည်', 'တင်ပြခဲ့သည်', 'အစည်းအဝေးဆုံးဖြတ်ချက်', or ending the title with 'ဆွေးနွေးချက်'. Instead, write naturally as a factual summary of the audio/video/news/talk/webinar (e.g., 'ယခု အသံဖိုင်/ဟောပြောပွဲ/သတင်းတွင် ...', '... ဟု ဖော်ပြထားသည်။', '... ဖြစ်ပေါ်လျက်ရှိသည်။').
 2. SCRIPT PURITY, ENGLISH FINANCE TERMS & NATURAL BURMESE: Output ONLY natural Myanmar Unicode and English ASCII letters/digits/punctuation. STRICTLY FORBIDDEN to leak any Telugu, Gujarati, Hindi, Arabic, Lao, Thai, Japanese, Korean, or Chinese characters. Keep standard English business, finance, accounting, tax, audit, valuation, and advisory terms (e.g., Finished Goods, Journal Entry, Manual, Inventory, Opening/Closing Balance, COGS, WAC, PPE, NBV, Depreciation, EBITDA, DCF, WACC, Due Diligence, IFRS, WHT, CT, CIT, Internal Control, KPI) in clean English rather than phonetic Burmese transliteration. Use properly joined Burmese words and proofread spelling carefully.
-3. FACTUAL KEY POINTS ("discussions"): Extract crisp, information-dense takeaway bullets starting with a short topic tag (e.g., '[ခေါင်းစဉ်] ...'). Include exact names, numbers, dates, locations, and cause-effect details grounded strictly in the transcript. Do NOT end bullets with 'ဆွေးနွေးခဲ့သည်။' or 'တင်ပြခဲ့သည်။'.
+3. DETAILED FACTUAL KEY POINTS ("discussions"): Extract information-dense takeaway bullets starting with a short topic tag (e.g., '[ခေါင်းစဉ်] ...'). Include EXACT names, numbers, percentages, ratios, rules/frameworks, dates, locations, and practical examples grounded strictly in the transcript. Do NOT end bullets with 'ဆွေးနွေးခဲ့သည်။' or 'တင်ပြခဲ့သည်။'.
 4. IGNORE OBVIOUS OUTRO/AD NOISE: If the very last line is an unrelated background ad or stray noise, omit it from the summary.
 5. NO DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
 6. FACTUAL DISCIPLINE: Never invent facts, names, dates, or figures not stated in the transcript.
@@ -812,8 +695,8 @@ Return valid JSON ONLY:
 {{
   "title": "Concise descriptive topic title (do NOT end with ဆွေးနွေးချက်)",
   "output": {{
-    "summary": "Clear, natural, non-meeting Myanmar general summary covering all key facts and context",
-    "discussions": ["[Key Point 1] Concrete factual takeaway with exact figures/names/context", "[Key Point 2] ..."],
+    "summary": "Clear, rich, non-meeting Myanmar general summary covering all key facts, frameworks, and context",
+    "discussions": ["[Key Point 1] Detailed factual takeaway with exact figures, examples, ratios, and context", "[Key Point 2] ..."],
     "decisions": [],
     "actionItems": []
   }}
@@ -871,27 +754,6 @@ Return valid JSON ONLY:
         else:
             clean_actions.append(_clean_item(a))
 
-    raw_terms = out.get("keyTerms") or [] if mode == "lecture" else []
-    clean_terms = []
-    for t in raw_terms:
-        if isinstance(t, dict) and str(t.get("term", "")).strip():
-            clean_terms.append({
-                "term": clean_text_artifacts(str(t.get("term", ""))),
-                "definition": clean_text_artifacts(str(t.get("definition", ""))),
-            })
-
-    clean_exam_tips = [_clean_item(x) for x in (out.get("examTips") or []) if str(x).strip()] if mode == "lecture" else []
-    clean_self_check = []
-    if mode == "lecture":
-        for sc in (out.get("selfCheck") or []):
-            if isinstance(sc, dict):
-                q_txt = clean_text_artifacts(str(sc.get("q") or sc.get("question") or "")).strip()
-                a_txt = clean_text_artifacts(str(sc.get("a") or sc.get("answer") or "")).strip()
-                if q_txt:
-                    clean_self_check.append({"q": q_txt, "a": a_txt})
-            elif str(sc).strip():
-                clean_self_check.append({"q": clean_text_artifacts(str(sc)).strip(), "a": ""})
-
     return {
         "title": clean_text_artifacts(str(data.get("title") or title_hint)),
         "output": {
@@ -899,9 +761,6 @@ Return valid JSON ONLY:
             "discussions": [_clean_item(x) for x in (out.get("discussions") or out.get("keyPoints") or [])],
             "decisions": [_clean_item(x) for x in (out.get("decisions") or [])] if mode == "meeting" else [],
             "actionItems": clean_actions,
-            "keyTerms": clean_terms,
-            "examTips": clean_exam_tips,
-            "selfCheck": clean_self_check,
         },
     }
 
@@ -923,20 +782,22 @@ def process_job_worker(
         chunks_dir = work_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
 
-        chunk_items: List[tuple[Path, int]] = []
+        chunk_items: List[tuple[Path, int, int]] = []
         total_dur = 0
         if len(raw_files) == 1:
             raw_file = raw_files[0]
             total_dur = probe_duration_sec(raw_file)
             split_paths = split_audio_ffmpeg(raw_file, chunks_dir, CHUNK_SECONDS)
             for idx, sp in enumerate(split_paths):
-                chunk_items.append((sp, idx * CHUNK_SECONDS))
+                c_dur = probe_duration_sec(sp) or CHUNK_SECONDS
+                chunk_items.append((sp, idx * CHUNK_SECONDS, c_dur))
+            if total_dur <= 0:
+                total_dur = sum(x[2] for x in chunk_items)
         else:
             # Multi-chunk live recording: verify converted MP3 exists, otherwise fall back to original raw chunk
             offset = 0
-            for idx, rf in enumerate(raw_files):
-                if not rf.exists() or rf.stat().st_size == 0:
-                    continue
+            valid_raws = [rf for rf in raw_files if rf.exists() and rf.stat().st_size > 0]
+            for idx, rf in enumerate(valid_raws):
                 dur = probe_duration_sec(rf)
                 out_mp3 = chunks_dir / f"live_chunk_{idx:04d}.mp3"
                 chosen = None
@@ -950,10 +811,16 @@ def process_job_worker(
                     chosen = rf
                 if not chosen.exists() or chosen.stat().st_size == 0:
                     raise RuntimeError(f"Live audio chunk {idx + 1} is missing or empty ({rf.name}).")
-                chunk_items.append((chosen, offset))
                 actual_dur = dur or probe_duration_sec(chosen)
-                offset += max(1, actual_dur)
-                total_dur += max(1, actual_dur)
+                # Safety fallback if WebM container still yields 0: never collapse non-final chunk to 1s
+                if actual_dur <= 0:
+                    if idx < len(valid_raws) - 1 and chosen.stat().st_size >= 500 * 1024:
+                        actual_dur = CHUNK_SECONDS
+                    else:
+                        actual_dur = max(1, int(round(chosen.stat().st_size / 8000)))
+                chunk_items.append((chosen, offset, actual_dur))
+                offset += actual_dur
+                total_dur += actual_dur
 
         if not chunk_items:
             raise RuntimeError("No valid audio chunks were received.")
@@ -965,10 +832,9 @@ def process_job_worker(
         all_transcript: List[Dict[str, str]] = []
         recent_norms: List[str] = []
         gender_map: Dict[str, str] = {}
-        for idx, (cpath, offset_sec) in enumerate(chunk_items):
+        for idx, (cpath, offset_sec, c_dur) in enumerate(chunk_items):
             prev_ctx = "\n".join(f"{t['speaker']}: {t['text']}" for t in all_transcript[-4:])
             roster = extract_speaker_roster(all_transcript)
-            c_dur = probe_duration_sec(cpath) or CHUNK_SECONDS
             segs = transcribe_chunk(
                 client,
                 cpath,
@@ -976,7 +842,7 @@ def process_job_worker(
                 language,
                 prev_ctx,
                 roster,
-                max_chunk_sec=max(CHUNK_SECONDS, c_dur),
+                max_chunk_sec=max(60, c_dur),
                 gender_map=gender_map,
             )
             # Cross-chunk deduplication to strip echoed prev_context lines
@@ -1000,12 +866,6 @@ def process_job_worker(
     except Exception as exc:
         job["stage"] = "failed"
         job["error"] = str(exc)
-        if SENTRY_ACTIVE:
-            sentry_sdk.capture_exception(exc)
-        send_telegram_alert(
-            f"Job Failed ({mode})",
-            f"File: {filename}\nDuration: {job.get('duration_sec', 0)}s\nError: {type(exc).__name__}: {str(exc)[:600]}",
-        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1020,25 +880,6 @@ def health():
         "chunk_seconds": CHUNK_SECONDS,
         "passcode_required": bool(APP_PASSCODE),
         "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        "sentry_enabled": SENTRY_ACTIVE,
-        "telegram_alerts_enabled": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
-    }
-
-
-@app.get("/api/app-version")
-def get_app_version():
-    return {
-        "latest_version": os.getenv("APP_LATEST_VERSION", "1.0.0").strip(),
-        "min_supported_version": os.getenv("APP_MIN_VERSION", "1.0.0").strip(),
-        "download_url": os.getenv(
-            "APP_DOWNLOAD_URL",
-            "https://github.com/zawooamk-art/Minuta_Mobile/releases/latest",
-        ).strip(),
-        "release_notes": os.getenv(
-            "APP_RELEASE_NOTES",
-            "Latest Minuta Beta release.",
-        ).strip(),
-        "support_url": os.getenv("APP_SUPPORT_URL", "").strip(),
     }
 
 
@@ -1057,7 +898,7 @@ async def create_transcription_job(
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(default=None),
     files: Optional[List[UploadFile]] = File(default=None),
-    mode: Literal["meeting", "summary", "lecture"] = Form("meeting"),
+    mode: Literal["meeting", "summary"] = Form("meeting"),
     language: Literal["bilingual", "my", "en"] = Form("bilingual"),
     x_passcode: Optional[str] = Header(default=None),
     x_gemini_key: Optional[str] = Header(default=None),
@@ -1156,7 +997,7 @@ def resummarize(
 
 class ExportDocxRequest(BaseModel):
     title: str = "Minuta Note"
-    mode: Literal["meeting", "summary", "lecture"] = "meeting"
+    mode: Literal["meeting", "summary"] = "meeting"
     duration_text: str = "00:00"
     output: Dict[str, Any] = {}
     transcript: List[Dict[str, Any]] = []
@@ -1173,10 +1014,8 @@ def _set_run_font(run, font_name: str = "Noto Sans Myanmar", size_pt: float = 10
     run.font.color.rgb = RGBColor.from_string(color_hex)
     rPr = run._element.get_or_add_rPr()
     rFonts = rPr.get_or_add_rFonts()
-    rFonts.set(qn("w:ascii"), font_name)
-    rFonts.set(qn("w:hAnsi"), font_name)
-    rFonts.set(qn("w:cs"), font_name)
-    rFonts.set(qn("w:eastAsia"), font_name)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rFonts.set(qn(attr), font_name)
 
 
 def _shade_paragraph(paragraph, fill_hex: str = "F8FAFC", left_border_hex: str = "4F46E5"):
@@ -1233,12 +1072,7 @@ def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
     for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
         rFonts.set(qn(attr), "Noto Sans Myanmar")
 
-    mode_labels = {
-        "meeting": "MEETING NOTE",
-        "lecture": "LECTURE NOTE",
-        "summary": "GENERAL SUMMARY",
-    }
-    label = "FULL TRANSCRIPT" if req.transcript_only else mode_labels.get(req.mode, "MEETING NOTE")
+    label = "FULL TRANSCRIPT" if req.transcript_only else ("GENERAL SUMMARY" if req.mode == "summary" else "MEETING NOTE")
 
     p_brand = doc.add_paragraph()
     p_brand.paragraph_format.space_before = Pt(0)
@@ -1259,7 +1093,6 @@ def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
         size_pt=9,
         color_hex="475569",
     )
-    # Bottom indigo divider under header
     pBdr = OxmlElement("w:pBdr")
     bottom = OxmlElement("w:bottom")
     bottom.set(qn("w:val"), "single")
@@ -1288,8 +1121,7 @@ def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
         out = req.output or {}
         summary = str(out.get("summary") or "").strip()
         if summary:
-            sum_heading = "Lecture Overview" if req.mode == "lecture" else "Executive Summary"
-            add_section_heading(sum_heading)
+            add_section_heading("Executive Summary")
             p_sum = doc.add_paragraph()
             p_sum.paragraph_format.left_indent = Mm(3)
             p_sum.paragraph_format.space_before = Pt(4)
@@ -1300,12 +1132,7 @@ def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
 
         discussions = [str(d).strip() for d in (out.get("discussions") or []) if str(d).strip()]
         if discussions:
-            pts_heading = (
-                "Key Concepts & Examples"
-                if req.mode == "lecture"
-                else ("Key Takeaways" if req.mode == "summary" else "Key Points")
-            )
-            add_section_heading(pts_heading)
+            add_section_heading("Key Takeaways" if req.mode == "summary" else "Key Points")
             for item in discussions:
                 p = doc.add_paragraph(style="List Bullet")
                 p.paragraph_format.space_before = Pt(1)
@@ -1358,44 +1185,6 @@ def _build_real_docx_bytes(req: ExportDocxRequest) -> bytes:
                         p.paragraph_format.space_after = Pt(2)
                         p.paragraph_format.line_spacing = 1.35
                         _set_run_font(p.add_run(val), size_pt=9.5, bold=is_bold, color_hex="0F172A")
-
-        elif req.mode == "lecture":
-            terms = out.get("keyTerms") or []
-            if terms:
-                add_section_heading("Key Terms & Definitions")
-                for t in terms:
-                    p = doc.add_paragraph(style="List Bullet")
-                    p.paragraph_format.space_after = Pt(3)
-                    _set_run_font(p.add_run(f"{t.get('term', '')}: "), size_pt=10.2, bold=True, color_hex="0F172A")
-                    _set_run_font(p.add_run(str(t.get("definition", ""))), size_pt=10.2, color_hex="334155")
-
-            tips = [str(x).strip() for x in (out.get("examTips") or []) if str(x).strip()]
-            if tips:
-                add_section_heading("Exam Tips & Watch-Outs")
-                for tip in tips:
-                    p = doc.add_paragraph()
-                    p.paragraph_format.left_indent = Mm(3)
-                    p.paragraph_format.space_after = Pt(4)
-                    _shade_paragraph(p, fill_hex="ECFDF5", left_border_hex="059669")
-                    _set_run_font(p.add_run(tip), size_pt=10.2, color_hex="064E3B")
-
-            self_check = out.get("selfCheck") or []
-            if self_check:
-                add_section_heading("Quick Self-Check")
-                for idx, item in enumerate(self_check, 1):
-                    p = doc.add_paragraph()
-                    p.paragraph_format.space_after = Pt(4)
-                    if isinstance(item, dict):
-                        q = str(item.get("q") or item.get("question") or "")
-                        a = str(item.get("a") or item.get("answer") or "")
-                        _set_run_font(p.add_run(f"{idx}. {q}"), size_pt=10.2, bold=True, color_hex="0F172A")
-                        if a:
-                            p_a = doc.add_paragraph()
-                            p_a.paragraph_format.left_indent = Mm(5)
-                            p_a.paragraph_format.space_after = Pt(4)
-                            _set_run_font(p_a.add_run(f"→ {a}"), size_pt=9.8, color_hex="334155")
-                    else:
-                        _set_run_font(p.add_run(f"{idx}. {item}"), size_pt=10.2, color_hex="0F172A")
     else:
         for seg in req.transcript or []:
             p = doc.add_paragraph()
@@ -1426,10 +1215,16 @@ def export_docx(
             status_code=500,
             detail="python-docx is not installed on the server. Add python-docx to requirements.txt.",
         ) from exc
+    from urllib.parse import quote
     safe_base = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (req.title or "minuta_note")).strip()[:60] or "minuta_note"
     filename = f"{safe_base}_Transcript.docx" if req.transcript_only else f"{safe_base}.docx"
+    ascii_base = re.sub(r"[^A-Za-z0-9._-]+", "_", safe_base).strip("._-") or "minuta_note"
+    ascii_filename = f"{ascii_base}_Transcript.docx" if req.transcript_only else f"{ascii_base}.docx"
+    utf8_filename = quote(filename, safe="")
     return Response(
         content=docx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_filename}"; filename*=UTF-8\'\'{utf8_filename}'
+        },
     )
