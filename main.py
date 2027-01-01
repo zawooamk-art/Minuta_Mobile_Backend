@@ -68,7 +68,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.10")
+app = FastAPI(title="Minuta Mobile Backend", version="1.3.11")
 
 
 @app.exception_handler(Exception)
@@ -1119,6 +1119,192 @@ async def create_transcription_job(
     )
     return {"job_id": job_id, "status": "queued"}
 
+
+
+
+class UrlJobRequest(BaseModel):
+    url: str
+    mode: Literal["meeting", "summary", "lecture"] = "summary"
+    language: Literal["bilingual", "my", "en"] = "bilingual"
+    title: Optional[str] = None
+
+
+MAX_URL_AUDIO_BYTES = 60 * 1024 * 1024  # 60 MB safety cap
+MAX_URL_DURATION_SEC = 7200             # 2 hours safety cap
+
+
+def _validate_public_url(raw_url: str) -> str:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    url = (raw_url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL is required.")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Please provide a valid public http:// or https:// link.")
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
+        raise HTTPException(status_code=400, detail="Local or private URLs are not allowed.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                raise HTTPException(status_code=400, detail="Private or internal IP addresses are not allowed.")
+    except HTTPException:
+        raise
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=400, detail=f"Could not resolve hostname: {host}") from exc
+    return url
+
+
+def _download_audio_from_url(url: str, work_dir: Path) -> tuple[Path, str]:
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError(
+            "yt-dlp is not installed on the server. Add yt-dlp to requirements.txt."
+        ) from exc
+
+    outtmpl = str(work_dir / "url_input.%(ext)s")
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "max_filesize": MAX_URL_AUDIO_BYTES,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "64",
+            }
+        ],
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                raise RuntimeError("No media information found at this URL.")
+            dur = info.get("duration") or 0
+            if dur and dur > MAX_URL_DURATION_SEC:
+                raise RuntimeError(
+                    f"Video/audio is too long ({int(dur // 60)} min). Maximum supported link duration is 120 minutes."
+                )
+            title = str(info.get("title") or "Social Media Audio").strip()[:120]
+            ydl.download([url])
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            "ဒီ link ကို server ကနေ တိုက်ရိုက်ဆွဲမရပါ (platform က block ထားတာ သို့မဟုတ် private link ဖြစ်နိုင်ပါတယ်)။ "
+            "ဖုန်းထဲက download လုပ်ထားတဲ့ .mp4/.m4a/.mp3 ဖိုင်ကို Upload တင်ပေးပါ။"
+        ) from exc
+
+    candidates = sorted(
+        [p for p in work_dir.glob("url_input.*") if p.is_file() and p.stat().st_size > 0],
+        key=lambda p: (0 if p.suffix.lower() == ".mp3" else 1, -p.stat().st_size),
+    )
+    if not candidates:
+        raise RuntimeError(
+            "No downloadable audio stream was found at this link. Please download the video/audio and upload it directly."
+        )
+    chosen = candidates[0]
+    if chosen.stat().st_size > MAX_URL_AUDIO_BYTES:
+        raise RuntimeError("Downloaded audio exceeds the 60 MB limit for URL imports.")
+    return chosen, title
+
+
+def _process_url_job_worker(
+    job_id: str,
+    work_dir: Path,
+    url: str,
+    mode: str,
+    language: str,
+    title_override: Optional[str],
+    x_gemini_key: Optional[str],
+):
+    job = JOBS.get(job_id)
+    if not job:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return
+    try:
+        job["stage"] = "downloading"
+        audio_path, fetched_title = _download_audio_from_url(url, work_dir)
+        final_title = (title_override or fetched_title or "Social Media Audio").strip()
+        job["title"] = final_title
+        process_job_worker(
+            job_id=job_id,
+            work_dir=work_dir,
+            raw_files=[audio_path],
+            mode=mode,
+            language=language,
+            filename=final_title,
+            user_gemini_key=x_gemini_key,
+        )
+    except Exception as exc:
+        job["stage"] = "error"
+        job["error"] = str(exc)
+        send_telegram_alert(
+            f"Minuta Alert — URL Job Failed ({mode})\nURL: {url[:180]}\nError: {type(exc).__name__}: {str(exc)[:500]}"
+        )
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.post("/api/jobs/from-url")
+async def create_url_transcription_job(
+    req: UrlJobRequest,
+    background_tasks: BackgroundTasks,
+    x_passcode: Optional[str] = Header(default=None),
+    x_gemini_key: Optional[str] = Header(default=None),
+):
+    verify_passcode(x_passcode)
+    if not (x_gemini_key or "").strip() and not os.getenv("GEMINI_API_KEY", "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="No Gemini API key configured on server or provided in X-Gemini-Key header.",
+        )
+    safe_url = _validate_public_url(req.url)
+
+    job_id = str(uuid.uuid4())
+    work_dir = Path(tempfile.mkdtemp(prefix=f"minuta_url_{job_id}_"))
+
+    if len(JOBS) >= MAX_STORED_JOBS:
+        JOBS.popitem(last=False)
+
+    initial_title = (req.title or "Social Media Audio").strip()
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "title": initial_title,
+        "source_url": safe_url,
+        "mode": req.mode,
+        "language": req.language,
+        "stage": "queued",
+        "duration_sec": 0,
+        "completed_chunks": 0,
+        "total_chunks": 0,
+        "transcript": [],
+        "output": None,
+        "error": None,
+    }
+
+    background_tasks.add_task(
+        _process_url_job_worker,
+        job_id,
+        work_dir,
+        safe_url,
+        req.mode,
+        req.language,
+        req.title,
+        x_gemini_key,
+    )
+    return {"job_id": job_id, "status": "queued"}
 
 @app.get("/api/jobs/{job_id}")
 def get_job_status(job_id: str, x_passcode: Optional[str] = Header(default=None)):
