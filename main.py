@@ -2,6 +2,7 @@ import hmac
 import io
 from datetime import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -68,7 +69,7 @@ def send_telegram_alert(title: str, details: str) -> None:
         pass
 
 
-app = FastAPI(title="Minuta Mobile Backend", version="1.3.13")
+app = FastAPI(title="Minuta Mobile Backend", version="1.4.2")
 
 
 @app.exception_handler(Exception)
@@ -660,12 +661,33 @@ def transcribe_chunk(
                 config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=16384),
             )
         )
-        return parse_transcript_lines(
-            resp.text or "",
+        raw_tx = (resp.text or "").strip()
+        segs = parse_transcript_lines(
+            raw_tx,
             offset_sec,
             max_chunk_sec=max_chunk_sec,
             gender_map=gender_map,
         )
+        if not segs and raw_tx:
+            # Fallback when Gemini returned clean spoken text without "Speaker 1:" line prefixes
+            cleaned_lines = [
+                clean_text_artifacts(ln.strip())
+                for ln in raw_tx.splitlines()
+                if ln.strip() and len(ln.strip()) >= 8
+            ]
+            # Ignore obvious "no speech" / "[music]" markers
+            meaningful = [
+                ln for ln in cleaned_lines
+                if not re.match(r"^\[?(?:music|silence|no speech|inaudible|applause|background noise)\]?$", ln, re.IGNORECASE)
+            ]
+            if meaningful:
+                joined = " ".join(meaningful)
+                segs = [{
+                    "time": format_hhmmss(offset_sec),
+                    "speaker": "Speaker 1",
+                    "text": joined[:12000],
+                }]
+        return segs
     finally:
         try:
             client.files.delete(name=uploaded.name)
@@ -705,7 +727,7 @@ STRICT QUALITY RULES:
    - 'actionItems': Extract every actionable next step mentioned or implied. 'owner' MUST be the exact person/team/role named (or 'To Confirm' if genuinely unnamed). 'task' MUST be concrete and executable—specify exact document, system, report, check, or follow-up (NEVER write generic phrases like 'ဆက်လက်ဆောင်ရွက်ရန်' or 'ပြင်ဆင်ရန်'). 'deadline' MUST state the exact date/day/timeframe mentioned (or 'TBD').
 7. FACTUAL DISCIPLINE: Never invent names, numbers, or deadlines not grounded in the transcript.
 
-Title hint: {title_hint}
+Title hint (label only — NOT a factual source): {title_hint}
 Full Transcript:
 {full_text}
 
@@ -767,7 +789,7 @@ STRICT RULES FOR LECTURE / WEBINAR NOTE:
 5. NO FAKE DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
 6. FACTUAL DISCIPLINE: Never invent facts, definitions, formulas, or exam tips not grounded in the transcript.
 
-Title hint: {title_hint}
+Title hint (label only — NOT a factual source): {title_hint}
 Full Transcript:
 {full_text}
 
@@ -805,7 +827,7 @@ STRICT RULES FOR GENERAL SUMMARY:
 5. NO DECISIONS OR ACTION ITEMS: Always return empty arrays [] for both 'decisions' and 'actionItems'.
 6. FACTUAL DISCIPLINE: Never invent facts, names, dates, or figures not stated in the transcript.
 
-Title hint: {title_hint}
+Title hint (label only — NOT a factual source): {title_hint}
 Full Transcript:
 {full_text}
 
@@ -838,7 +860,34 @@ Return valid JSON ONLY:
             "\n\nOUTPUT LANGUAGE: Write natural Myanmar Unicode paired with clean English "
             "technical, business, finance, and academic terms (bilingual MM + EN)."
         )
-    prompt = prompt + lang_override
+    grounding_override = (
+        "\n\nZERO-ASSUMPTION & STRICT TRANSCRIPT GROUNDING (MANDATORY FOR ALL MODES): "
+        "Base EVERY single word strictly on what is explicitly stated in the Full Transcript above. "
+        "Do NOT assume, guess, extrapolate, or inject outside facts from general knowledge, the Title hint, "
+        "or filename. If the transcript does not explicitly contain enough information for a field "
+        "(such as decisions, actionItems, keyTerms, examTips, or selfCheck), return an empty array [] "
+        "instead of inventing or inferring content. Never pad missing details with assumptions."
+    )
+    burmese_quality_rule = (
+        "\n\nBURMESE EDITORIAL QUALITY & ANTI-PADDING RULES (CRITICAL):\n"
+        "1. NO FORCED ENGLISH FOR EVERYDAY/CULTURAL/RELIGIOUS TERMS: Even in MM+EN bilingual mode, "
+        "keep English ONLY for genuine technical, business, finance, accounting, IT, engineering, medical, "
+        "or specialized academic jargon (e.g., EBITDA, IFRS, WACC, API, SKU, Regression). "
+        "NEVER leave ordinary everyday, family, cultural, or religious words in English (e.g., write ဗုဒ္ဓ / မြတ်စွာဘုရား "
+        "NOT Buddha; မေတ္တာတရား NOT Loving Kindness; မျှော်လင့်ချက် NOT Expectation; စိတ်ဓာတ်/အတွေးအခေါ် NOT Mentality).\n"
+        "2. ACCURATE CONCEPT PAIRING: Never merge two distinct Burmese concepts under one English label "
+        "(e.g., မေတ္တာ != သည်းခံခြင်း; do not write 'မေတ္တာတရားနှင့် သည်းခံခြင်း (Loving Kindness)').\n"
+        "3. NO REPETITION / SHORT-CLIP CAP: If the recording is under 5 minutes (approx. < 300s), extract at most "
+        "4–5 distinct, non-overlapping key points. NEVER repeat the same core message in multiple bullets just to pad count.\n"
+        "4. NATURAL BURMESE REGISTER & WORD CHOICE: Write smooth, idiomatic Burmese with ONE consistent tone "
+        "(avoid stiff compounds like 'ဟောပြောချက်သင်ခန်းစာ' — use 'ဤဟောပြောချက်တွင်' or 'ယခုတရားတော်တွင်'; avoid awkward "
+        "literals like 'အပြင်ပွဲများမှ ဖိစီးမှုများ' — use 'ပြင်ပမှ ဖိစီးမှုများ'; use context-appropriate gentle phrasing "
+        "instead of harsh words like 'ဆိုးသွမ်း' for minor children behavior).\n"
+        "5. DYNAMIC KEY TERMS (NO FORCED QUIZZES): In lecture mode, populate keyTerms ONLY when the speaker "
+        "actually teaches/defines specialized academic, technical, or professional concepts. For sermons, motivational "
+        "talks, or general reflections without specialized jargon, return keyTerms: [] instead of forcing everyday words."
+    )
+    prompt = prompt + lang_override + grounding_override + burmese_quality_rule
 
     resp = call_with_retry(
         lambda model_name: client.models.generate_content(
@@ -1013,10 +1062,32 @@ def process_job_worker(
             job["completed_chunks"] = idx + 1
             job["transcript"] = all_transcript
 
+        if not all_transcript:
+            raise RuntimeError(
+                "ဒီ audio/video ထဲမှာ စကားပြောသံ (speech) မတွေ့ရပါ — background music သီးသန့်ဖြစ်တာ သို့မဟုတ် အသံတိုးလွန်းတာ ဖြစ်နိုင်ပါတယ်။"
+            )
         job["stage"] = "summarizing"
         synth = synthesize_notes(client, all_transcript, mode, filename, language=language)
         job["title"] = synth["title"]
         job["output"] = synth["output"]
+        # Stage 2: Deduct minutes & unlock referral bonus if authenticated user job
+        owner_id = job.get("user_id")
+        if owner_id and _supabase_configured():
+            used_min = max(1, int(math.ceil((job.get("duration_sec") or 60) / 60.0)))
+            deduct_res = _supabase_rpc("deduct_minutes", {
+                "p_user_id": owner_id,
+                "p_minutes": used_min,
+                "p_job_id": job_id,
+                "p_mode": mode,
+                "p_title": (synth["title"] or filename)[:160],
+            })
+            if deduct_res and isinstance(deduct_res, list) and deduct_res[0].get("success"):
+                job["minutes_deducted"] = used_min
+                job["remaining_minutes"] = deduct_res[0].get("remaining_minutes")
+            _supabase_rpc("reward_referral_if_eligible", {
+                "p_user_id": owner_id,
+                "p_bonus_minutes": 30,
+            })
         job["stage"] = "completed"
     except Exception as exc:
         job["stage"] = "failed"
@@ -1043,6 +1114,8 @@ def health():
         "server_has_key": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "sentry_enabled": SENTRY_ACTIVE,
         "telegram_alerts_enabled": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
+        "supabase_configured": _supabase_configured(),
+        "enforce_credits": ENFORCE_CREDITS,
     }
 
 
@@ -1082,8 +1155,9 @@ async def create_transcription_job(
     language: Literal["bilingual", "my", "en"] = Form("bilingual"),
     x_passcode: Optional[str] = Header(default=None),
     x_gemini_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    verify_passcode(x_passcode)
+    auth_user = _resolve_optional_user(authorization, x_passcode)
     if not (x_gemini_key or "").strip() and not os.getenv("GEMINI_API_KEY", "").strip():
         raise HTTPException(
             status_code=400,
@@ -1116,6 +1190,7 @@ async def create_transcription_job(
 
     JOBS[job_id] = {
         "job_id": job_id,
+        "user_id": auth_user.get("id") if auth_user else None,
         "title": primary_name,
         "mode": mode,
         "language": language,
@@ -1285,8 +1360,9 @@ async def create_url_transcription_job(
     background_tasks: BackgroundTasks,
     x_passcode: Optional[str] = Header(default=None),
     x_gemini_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    verify_passcode(x_passcode)
+    auth_user = _resolve_optional_user(authorization, x_passcode)
     if not (x_gemini_key or "").strip() and not os.getenv("GEMINI_API_KEY", "").strip():
         raise HTTPException(
             status_code=400,
@@ -1303,6 +1379,7 @@ async def create_url_transcription_job(
     initial_title = (req.title or "Social Media Audio").strip()
     JOBS[job_id] = {
         "job_id": job_id,
+        "user_id": auth_user.get("id") if auth_user else None,
         "title": initial_title,
         "source_url": safe_url,
         "mode": req.mode,
@@ -1704,3 +1781,259 @@ def export_docx(
             "Content-Disposition": f'attachment; filename="{ascii_filename}"; filename*=UTF-8\'\'{utf8_filename}'
         },
     )
+
+
+# ============================================================================
+# STAGE 2: Supabase Auth, Option A Credits, Referral & KBZPay/WavePay Top-ups
+# ============================================================================
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+ENFORCE_CREDITS = os.getenv("ENFORCE_CREDITS", "false").strip().lower() in ("1", "true", "yes")
+
+
+def _supabase_configured() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def _supabase_request(
+    method: str,
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    bearer_token: Optional[str] = None,
+    timeout: int = 12,
+) -> Any:
+    import urllib.request
+    import urllib.error
+
+    if not _supabase_configured():
+        return None
+    url = f"{SUPABASE_URL}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {bearer_token or SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Prefer": "return=representation",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        print(f"[Supabase HTTP {exc.code}] {method} {path}: {err_body}")
+        return None
+    except Exception as exc:
+        print(f"[Supabase Error] {method} {path}: {exc}")
+        return None
+
+
+def _supabase_rpc(fn_name: str, params: Dict[str, Any]) -> Any:
+    return _supabase_request("POST", f"/rest/v1/rpc/{fn_name}", payload=params)
+
+
+def _verify_supabase_user(authorization: Optional[str]) -> Dict[str, Any]:
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured on this server.")
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing Authorization Bearer token.")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Empty Authorization Bearer token.")
+    user = _supabase_request("GET", "/auth/v1/user", bearer_token=token)
+    if not isinstance(user, dict) or not user.get("id"):
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    return user
+
+
+def _resolve_optional_user(
+    authorization: Optional[str],
+    x_passcode: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Allow Stage 1 Beta passcode when ENFORCE_CREDITS=false; enforce Supabase JWT + balance when true."""
+    has_bearer = bool(authorization and authorization.lower().startswith("bearer "))
+    if has_bearer and _supabase_configured():
+        user = _verify_supabase_user(authorization)
+        if ENFORCE_CREDITS:
+            rows = _supabase_request("GET", f"/rest/v1/profiles?id=eq.{user['id']}&select=minutes_balance")
+            bal = int(rows[0].get("minutes_balance", 0)) if isinstance(rows, list) and rows else 0
+            if bal <= 0:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Insufficient minutes balance. Please top up a credit pack to continue.",
+                )
+        return user
+    if ENFORCE_CREDITS:
+        raise HTTPException(status_code=401, detail="Please sign in to transcribe audio.")
+    verify_passcode(x_passcode)
+    return None
+
+
+def _verify_admin(x_admin_key: Optional[str]) -> None:
+    if not ADMIN_API_KEY:
+        raise HTTPException(status_code=503, detail="ADMIN_API_KEY is not configured on the server.")
+    provided = (x_admin_key or "").strip()
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), ADMIN_API_KEY.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+
+
+class ReferralApplyRequest(BaseModel):
+    referral_code: str
+
+
+class TopupSubmitRequest(BaseModel):
+    pack_code: str
+    payment_method: Literal["kpay", "wavepay", "aya_pay", "bank"] = "kpay"
+    transaction_ref: str
+    amount_mmk: Optional[int] = None
+
+
+class AdminTopupActionRequest(BaseModel):
+    admin_note: Optional[str] = "Verified"
+
+
+@app.get("/api/me")
+def get_my_profile(authorization: Optional[str] = Header(default=None)):
+    user = _verify_supabase_user(authorization)
+    rows = _supabase_request(
+        "GET",
+        f"/rest/v1/profiles?id=eq.{user['id']}&select=id,email,display_name,plan_tier,minutes_balance,referral_code,referred_by,referral_rewarded,lifetime_purchased_minutes,role",
+    )
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    return rows[0]
+
+
+@app.get("/api/credit-packs")
+def list_credit_packs():
+    if _supabase_configured():
+        rows = _supabase_request(
+            "GET",
+            "/rest/v1/credit_packs?is_active=eq.true&order=sort_order.asc&select=code,name,minutes,price_usd,price_mmk,sort_order",
+        )
+        if isinstance(rows, list) and rows:
+            return {"packs": rows}
+    # Safe FX-Safe Option A fallback catalog (ready up to 7,000 MMK/USD)
+    return {
+        "packs": [
+            {"code": "pack_3h", "name": "Starter 3 Hours", "minutes": 180, "price_usd": 0.79, "price_mmk": 5500, "sort_order": 1},
+            {"code": "pack_6h", "name": "Standard 6 Hours", "minutes": 360, "price_usd": 1.43, "price_mmk": 10000, "sort_order": 2},
+            {"code": "pack_15h", "name": "Plus 15 Hours", "minutes": 900, "price_usd": 3.29, "price_mmk": 23000, "sort_order": 3},
+            {"code": "pack_30h", "name": "Power 30 Hours", "minutes": 1800, "price_usd": 6.29, "price_mmk": 44000, "sort_order": 4},
+            {"code": "pack_50h", "name": "Max / Team 50 Hrs", "minutes": 3000, "price_usd": 10.00, "price_mmk": 70000, "sort_order": 5},
+        ]
+    }
+
+
+@app.post("/api/referral/apply")
+def apply_referral(
+    req: ReferralApplyRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    user = _verify_supabase_user(authorization)
+    res = _supabase_rpc("apply_referral_code", {
+        "p_user_id": user["id"],
+        "p_referral_code": req.referral_code.strip().upper(),
+    })
+    if not isinstance(res, list) or not res:
+        raise HTTPException(status_code=500, detail="Could not apply referral code right now.")
+    row = res[0]
+    if not row.get("success"):
+        raise HTTPException(status_code=400, detail=row.get("message", "Invalid referral code."))
+    return row
+
+
+@app.post("/api/topup-request")
+def submit_topup_request(
+    req: TopupSubmitRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    user = _verify_supabase_user(authorization)
+    tx_ref = (req.transaction_ref or "").strip()
+    if len(tx_ref) < 4:
+        raise HTTPException(status_code=400, detail="Please enter a valid payment transaction ID / reference.")
+    packs = _supabase_request(
+        "GET",
+        f"/rest/v1/credit_packs?code=eq.{req.pack_code}&is_active=eq.true&select=code,name,minutes,price_mmk",
+    )
+    if not isinstance(packs, list) or not packs:
+        raise HTTPException(status_code=404, detail="Selected credit pack not found.")
+    pack = packs[0]
+    created = _supabase_request("POST", "/rest/v1/topup_requests", payload={
+        "user_id": user["id"],
+        "pack_code": pack["code"],
+        "minutes_requested": int(pack["minutes"]),
+        "amount_mmk": req.amount_mmk if req.amount_mmk is not None else pack.get("price_mmk"),
+        "payment_method": req.payment_method,
+        "transaction_ref": tx_ref,
+        "status": "pending",
+    })
+    if not isinstance(created, list) or not created:
+        raise HTTPException(status_code=500, detail="Failed to submit top-up request.")
+    row = created[0]
+    send_telegram_alert(
+        "New Top-Up Request",
+        f"User: {user.get('email') or user['id']}\n"
+        f"Pack: {pack['name']} ({pack['minutes']} min)\n"
+        f"Amount: {row.get('amount_mmk')} MMK\n"
+        f"Method: {req.payment_method.upper()}\n"
+        f"Ref: {tx_ref}\n"
+        f"ID: {row.get('id')}",
+    )
+    return {"status": "pending", "request": row}
+
+
+@app.get("/api/admin/topup-requests")
+def admin_list_topups(
+    status: str = "pending",
+    x_admin_key: Optional[str] = Header(default=None),
+):
+    _verify_admin(x_admin_key)
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase is not configured.")
+    rows = _supabase_request(
+        "GET",
+        f"/rest/v1/topup_requests?status=eq.{status}&order=created_at.desc&select=*",
+    )
+    return {"requests": rows if isinstance(rows, list) else []}
+
+
+@app.post("/api/admin/topup-requests/{topup_id}/approve")
+def admin_approve_topup(
+    topup_id: str,
+    req: AdminTopupActionRequest,
+    x_admin_key: Optional[str] = Header(default=None),
+):
+    _verify_admin(x_admin_key)
+    res = _supabase_rpc("approve_topup", {
+        "p_topup_id": topup_id,
+        "p_admin_note": (req.admin_note or "Verified").strip(),
+    })
+    if not isinstance(res, list) or not res:
+        raise HTTPException(status_code=500, detail="Failed to approve top-up.")
+    row = res[0]
+    if not row.get("success"):
+        raise HTTPException(status_code=400, detail=row.get("message", "Could not approve top-up."))
+    return row
+
+
+@app.post("/api/admin/topup-requests/{topup_id}/reject")
+def admin_reject_topup(
+    topup_id: str,
+    req: AdminTopupActionRequest,
+    x_admin_key: Optional[str] = Header(default=None),
+):
+    _verify_admin(x_admin_key)
+    res = _supabase_rpc("reject_topup", {
+        "p_topup_id": topup_id,
+        "p_admin_note": (req.admin_note or "Payment reference not found").strip(),
+    })
+    if not isinstance(res, list) or not res:
+        raise HTTPException(status_code=500, detail="Failed to reject top-up.")
+    row = res[0]
+    if not row.get("success"):
+        raise HTTPException(status_code=400, detail=row.get("message", "Could not reject top-up."))
+    return row
